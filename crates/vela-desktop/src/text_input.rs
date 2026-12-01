@@ -58,6 +58,13 @@ pub fn bind_text_input_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputVariant {
+    FormField,
+    PillSearch,
+    BorderlessComposer,
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -68,12 +75,19 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    dark_mode: bool,
+    variant: InputVariant,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
 impl TextInput {
-    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+    pub fn new(
+        cx: &mut Context<Self>,
+        placeholder: impl Into<SharedString>,
+        variant: InputVariant,
+        dark_mode: bool,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
@@ -84,6 +98,15 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            dark_mode,
+            variant,
+        }
+    }
+
+    pub fn set_dark_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if self.dark_mode != dark {
+            self.dark_mode = dark;
+            cx.notify();
         }
     }
 
@@ -547,9 +570,9 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        size(px(1.8), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0x6366f1),
+                    rgb(0x0099ff),
                 )),
             )
         } else {
@@ -565,7 +588,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x6366f144),
+                    rgba(0x0099ff44),
                 )),
                 None,
             )
@@ -615,10 +638,17 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        div()
+        let fg = if self.dark_mode {
+            rgb(0xf3f4f6)
+        } else {
+            rgb(0x111827)
+        };
+
+        let base = div()
             .flex()
-            .items_center()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .key_context("VelaTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -639,16 +669,46 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .bg(rgb(0x1e2433))
-            .border_1()
-            .border_color(if focused { rgb(0x6366f1) } else { rgb(0x334155) })
-            .rounded(px(8.))
-            .px(px(10.))
-            .py(px(7.))
-            .text_size(px(14.))
-            .line_height(px(20.))
-            .text_color(rgb(0xf1f5f9))
-            .child(TextElement { input: cx.entity() })
+            .text_color(fg);
+
+        match self.variant {
+            InputVariant::BorderlessComposer => base
+                .flex_1()
+                .items_start()
+                .py(px(4.))
+                .text_size(px(13.5))
+                .line_height(px(21.))
+                .child(TextElement { input: cx.entity() }),
+            InputVariant::PillSearch => base
+                .items_center()
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .child(TextElement { input: cx.entity() }),
+            InputVariant::FormField => {
+                let bg = if self.dark_mode {
+                    rgb(0x262626)
+                } else {
+                    rgb(0xf2f3f5)
+                };
+                let border = if focused {
+                    rgb(0x0099ff)
+                } else if self.dark_mode {
+                    rgb(0x333333)
+                } else {
+                    rgb(0xe5e7eb)
+                };
+                base.items_center()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .rounded(px(8.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .child(TextElement { input: cx.entity() })
+            }
+        }
     }
 }
 

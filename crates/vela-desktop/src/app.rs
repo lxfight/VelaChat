@@ -2,8 +2,9 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    PathPromptOptions, SharedString, Window, div, img, prelude::*, px, rgb,
+    AnyElement, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
+    MouseDownEvent, PathPromptOptions, SharedString, Subscription, Window, WindowAppearance, div,
+    img, prelude::*, px, rgb, rgba, svg,
 };
 use vela_protocol::{
     AppCommand, BotConfig, BotConnectionState, BotTriggerMode, ChatMessage, Conversation,
@@ -13,48 +14,75 @@ use vela_protocol::{
 };
 
 use crate::bridge::{CoreBridge, InitialSnapshot};
-use crate::text_input::{TextInput, TextInputEvent};
+use crate::desktop_integration::send_native_notification;
+use crate::markdown::render_markdown;
+use crate::text_input::{InputVariant, TextInput, TextInputEvent};
+use crate::theme::{ThemeMode, ThemePalette, avatar_color_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Chat,
-    BotHub,
-    ProtocolLogs,
+    Bots,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance,
+    OneBot,
+    ProtocolDebug,
+    IdentityAbout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveModal {
+    CreateGroup,
+    JoinTicket,
+    AddBot,
+    P2pTicket,
+    EditAnnouncement,
+    InviteBot,
+    Profile,
+    Settings(SettingsTab),
 }
 
 pub struct VelaApp {
     focus_handle: FocusHandle,
     bridge: CoreBridge,
+    _appearance_sub: Subscription,
+
+    theme_mode: ThemeMode,
+    system_appearance: WindowAppearance,
+    notifications_enabled: bool,
+
     active_tab: NavTab,
     show_right_drawer: bool,
-    show_disclaimer: bool,
-    dark_theme: bool,
+    show_plus_menu: bool,
+    active_modal: Option<ActiveModal>,
+    toast_message: Option<String>,
 
     profile: UserProfile,
     conversations: Vec<Conversation>,
     selected_conv_id: Option<String>,
+    selected_bot_id: Option<String>,
     messages_by_conv: HashMap<String, Vec<ChatMessage>>,
     reactions_by_msg: HashMap<String, Vec<MessageReaction>>,
     members_by_group: HashMap<String, Vec<GroupMember>>,
     bots: Vec<(BotConfig, BotConnectionState)>,
     protocol_logs: VecDeque<ProtocolLogEntry>,
     search_results: Vec<ChatMessage>,
+    group_tickets: HashMap<String, String>,
 
     onebot_server_running: bool,
     onebot_server_addr: Option<String>,
-
     reply_target: Option<ChatMessage>,
-    status_banner: Option<String>,
-    group_tickets: HashMap<String, String>,
 
-    // Chat composer, search & quick group creation / P2P ticket join inputs
+    // Inputs
     composer_input: Entity<TextInput>,
     search_input: Entity<TextInput>,
-    new_group_input: Entity<TextInput>,
-    join_ticket_input: Entity<TextInput>,
-    announcement_input: Entity<TextInput>,
-
-    // Bot Hub form inputs
+    modal_group_name: Entity<TextInput>,
+    modal_ticket_input: Entity<TextInput>,
+    modal_announcement_input: Entity<TextInput>,
+    modal_nickname_input: Entity<TextInput>,
     bot_name_input: Entity<TextInput>,
     bot_ws_input: Entity<TextInput>,
     bot_token_input: Entity<TextInput>,
@@ -71,15 +99,54 @@ impl VelaApp {
     pub fn new(
         bridge: CoreBridge,
         snapshot: InitialSnapshot,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected_conv_id = snapshot.conversations.first().map(|c| c.id.clone());
+        let theme_mode = ThemeMode::System;
+        let system_appearance = window.appearance();
+        let dark = theme_mode.is_dark(system_appearance);
 
-        let composer_input = cx.new(|cx| TextInput::new(cx, "输入消息，回车发送（支持 @Bot 与 Markdown 回复）..."));
-        let search_input = cx.new(|cx| TextInput::new(cx, "全文搜索聊天记录 (FTS5)..."));
-        let new_group_input = cx.new(|cx| TextInput::new(cx, "新建本地群名称..."));
-        let join_ticket_input = cx.new(|cx| TextInput::new(cx, "粘贴 vela1:... 群口令加入"));
-        let announcement_input = cx.new(|cx| TextInput::new(cx, "输入新群公告后回车更新..."));
+        let selected_conv_id = snapshot.conversations.first().map(|c| c.id.clone());
+        let selected_bot_id = snapshot.bots.first().map(|(b, _)| b.id.clone());
+
+        let composer_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "输入消息，支持 Markdown 与 @Bot（Enter 发送）...",
+                InputVariant::BorderlessComposer,
+                dark,
+            )
+        });
+        let search_input = cx.new(|cx| TextInput::new(cx, "搜索", InputVariant::PillSearch, dark));
+        let modal_group_name = cx.new(|cx| {
+            TextInput::new(cx, "例如：AI 闲聊实验室", InputVariant::FormField, dark)
+        });
+        let modal_ticket_input = cx.new(|cx| {
+            TextInput::new(cx, "粘贴 vela1:... 群邀请口令", InputVariant::FormField, dark)
+        });
+        let modal_announcement_input = cx.new(|cx| {
+            TextInput::new(cx, "输入群公告内容...", InputVariant::FormField, dark)
+        });
+        let nickname_init = snapshot.profile.nickname.clone();
+        let modal_nickname_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "你的显示昵称", InputVariant::FormField, dark);
+            input.set_value(nickname_init, cx);
+            input
+        });
+        let bot_name_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "Bot 名称（如 AstrBot）", InputVariant::FormField, dark);
+            input.set_value("AstrBot", cx);
+            input
+        });
+        let bot_ws_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "ws://127.0.0.1:6199/ws", InputVariant::FormField, dark);
+            input.set_value("ws://127.0.0.1:6199/ws", cx);
+            input
+        });
+        let bot_token_input = cx.new(|cx| {
+            TextInput::new(cx, "Access Token（可选，留空表示无鉴权）", InputVariant::FormField, dark)
+        });
+
         let mut group_tickets = HashMap::new();
         let mut reactions_by_msg = HashMap::new();
         for conv in &snapshot.conversations {
@@ -90,54 +157,54 @@ impl VelaApp {
                 reactions_by_msg.insert(mid, rxns);
             }
         }
-        let bot_name_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "Bot 名称（如 AstrBot）");
-            input.set_value("AstrBot", cx);
-            input
-        });
-        let bot_ws_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "ws://127.0.0.1:6199/ws");
-            input.set_value("ws://127.0.0.1:6199/ws", cx);
-            input
-        });
-        let bot_token_input = cx.new(|cx| TextInput::new(cx, "Access Token（可选，留空表示无鉴权）"));
 
         cx.subscribe(&composer_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submit) {
                 this.submit_composer(cx);
+            } else {
+                cx.notify();
             }
         })
         .detach();
 
-        cx.subscribe(&new_group_input, |this, _, event: &TextInputEvent, cx| {
+        cx.subscribe(&search_input, |this, _, _: &TextInputEvent, cx| {
+            this.run_message_search(cx);
+        })
+        .detach();
+
+        cx.subscribe(&modal_group_name, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submit) {
-                this.create_group_from_input(cx);
+                this.confirm_create_group(cx);
             }
         })
         .detach();
 
-        cx.subscribe(&join_ticket_input, |this, _, event: &TextInputEvent, cx| {
+        cx.subscribe(&modal_ticket_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submit) {
-                this.join_group_from_input(cx);
+                this.confirm_join_ticket(cx);
             }
         })
         .detach();
 
-        cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| {
-            if matches!(event, TextInputEvent::Submit | TextInputEvent::Changed) {
-                this.run_message_search(cx);
-            }
-        })
-        .detach();
-
-        cx.subscribe(&announcement_input, |this, _, event: &TextInputEvent, cx| {
+        cx.subscribe(&modal_announcement_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submit) {
-                this.update_announcement_from_input(cx);
+                this.confirm_save_announcement(cx);
             }
         })
         .detach();
 
-        // Spawn GPUI async receiver for backend UiEvents without blocking UI thread.
+        // Live follow OS Dark/Light appearance changes.
+        let entity = cx.entity().downgrade();
+        let appearance_sub = window.observe_window_appearance(move |window, cx| {
+            let new_app = window.appearance();
+            let _ = entity.update(cx, |this, cx| {
+                this.system_appearance = new_app;
+                this.sync_inputs_theme(cx);
+                cx.notify();
+            });
+        });
+
+        // Bridge backend Tokio UiEvents into GPUI UI state.
         let events_rx = bridge.events();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events_rx.recv().await {
@@ -155,33 +222,66 @@ impl VelaApp {
         Self {
             focus_handle: cx.focus_handle(),
             bridge,
+            _appearance_sub: appearance_sub,
+            theme_mode,
+            system_appearance,
+            notifications_enabled: true,
             active_tab: NavTab::Chat,
             show_right_drawer: true,
-            show_disclaimer: true,
-            dark_theme: true,
+            show_plus_menu: false,
+            active_modal: None,
+            toast_message: None,
             profile: snapshot.profile,
             conversations: snapshot.conversations,
             selected_conv_id,
+            selected_bot_id,
             messages_by_conv: snapshot.messages_by_conv,
             reactions_by_msg,
             members_by_group: snapshot.members_by_group,
             bots: snapshot.bots,
             protocol_logs: VecDeque::with_capacity(200),
             search_results: Vec::new(),
+            group_tickets,
             onebot_server_running: false,
             onebot_server_addr: None,
             reply_target: None,
-            status_banner: None,
-            group_tickets,
             composer_input,
             search_input,
-            new_group_input,
-            join_ticket_input,
-            announcement_input,
+            modal_group_name,
+            modal_ticket_input,
+            modal_announcement_input,
+            modal_nickname_input,
             bot_name_input,
             bot_ws_input,
             bot_token_input,
             bot_trigger_mode: BotTriggerMode::AllMessages,
+        }
+    }
+
+    fn palette(&self) -> ThemePalette {
+        ThemePalette::for_mode(self.theme_mode, self.system_appearance)
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_mode = mode;
+        self.sync_inputs_theme(cx);
+        cx.notify();
+    }
+
+    fn sync_inputs_theme(&self, cx: &mut Context<Self>) {
+        let dark = self.theme_mode.is_dark(self.system_appearance);
+        for input in [
+            &self.composer_input,
+            &self.search_input,
+            &self.modal_group_name,
+            &self.modal_ticket_input,
+            &self.modal_announcement_input,
+            &self.modal_nickname_input,
+            &self.bot_name_input,
+            &self.bot_ws_input,
+            &self.bot_token_input,
+        ] {
+            input.update(cx, |i, cx| i.set_dark_mode(dark, cx));
         }
     }
 
@@ -204,19 +304,41 @@ impl VelaApp {
                     *existing = conv.clone();
                 } else {
                     self.conversations.insert(0, conv.clone());
-                    if self.selected_conv_id.is_none() {
-                        self.selected_conv_id = Some(conv.id.clone());
-                    }
+                    self.selected_conv_id = Some(conv.id.clone());
                 }
-                self.conversations
-                    .sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_message_at.cmp(&a.last_message_at)));
+                self.conversations.sort_by(|a, b| {
+                    b.pinned
+                        .cmp(&a.pinned)
+                        .then(b.last_message_at.cmp(&a.last_message_at))
+                });
             }
             UiEvent::MessageAppended(msg) => {
+                let is_incoming = msg.sender_id != self.profile.id;
+                let conv_muted = self
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == msg.conversation_id)
+                    .map(|c| c.muted)
+                    .unwrap_or(false);
+                let conv_title = self
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == msg.conversation_id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| "VelaChat".into());
+
                 let entry = self
                     .messages_by_conv
                     .entry(msg.conversation_id.clone())
                     .or_default();
                 if !entry.iter().any(|m| m.id == msg.id) {
+                    if is_incoming && self.notifications_enabled && !conv_muted {
+                        let preview = MessageSegment::plain_preview(&msg.segments);
+                        send_native_notification(
+                            format!("{} · {}", msg.sender_name, conv_title),
+                            preview,
+                        );
+                    }
                     entry.push(msg);
                 }
             }
@@ -251,7 +373,11 @@ impl VelaApp {
                 target_name,
                 ..
             } => {
-                self.status_banner = Some(format!("{sender_name} 拍了拍 {target_name}"));
+                let text = format!("{sender_name} 拍了拍 {target_name}");
+                if self.notifications_enabled {
+                    send_native_notification("VelaChat 戳一戳", text.clone());
+                }
+                self.toast_message = Some(text);
             }
             UiEvent::GroupMembersUpdated { group_id, members } => {
                 self.members_by_group.insert(group_id, members);
@@ -259,7 +385,7 @@ impl VelaApp {
             UiEvent::GroupTicketGenerated { group_id, ticket } => {
                 self.group_tickets.insert(group_id, ticket.clone());
                 cx.write_to_clipboard(ClipboardItem::new_string(ticket));
-                self.status_banner = Some("群联机已开启！邀请口令已自动复制到剪贴板，发给好友粘贴即可加入".into());
+                self.toast_message = Some("P2P 群联机已开启，邀请口令已复制到剪贴板".into());
             }
             UiEvent::MediaReady { .. } => {}
             UiEvent::OneBotServerStatus { running, bind_addr } => {
@@ -267,8 +393,7 @@ impl VelaApp {
                 self.onebot_server_addr = bind_addr.clone();
                 if running {
                     if let Some(addr) = bind_addr {
-                        self.status_banner =
-                            Some(format!("OneBot HTTP / 正向 WS 服务已启动: http://{addr}"));
+                        self.toast_message = Some(format!("OneBot HTTP / 正向 WS 已启动: {addr}"));
                     }
                 }
             }
@@ -278,6 +403,9 @@ impl VelaApp {
                 }
             }
             UiEvent::BotConfigUpdated(cfg) => {
+                if self.selected_bot_id.is_none() {
+                    self.selected_bot_id = Some(cfg.id.clone());
+                }
                 if let Some((existing, _)) = self.bots.iter_mut().find(|(b, _)| b.id == cfg.id) {
                     *existing = cfg;
                 } else {
@@ -286,6 +414,9 @@ impl VelaApp {
             }
             UiEvent::BotDeleted { bot_id } => {
                 self.bots.retain(|(b, _)| b.id != bot_id);
+                if self.selected_bot_id.as_deref() == Some(bot_id.as_str()) {
+                    self.selected_bot_id = self.bots.first().map(|(b, _)| b.id.clone());
+                }
             }
             UiEvent::ProtocolLog(entry) => {
                 if self.protocol_logs.len() >= 200 {
@@ -294,7 +425,7 @@ impl VelaApp {
                 self.protocol_logs.push_back(entry);
             }
             UiEvent::ErrorNotice { message } => {
-                self.status_banner = Some(message);
+                self.toast_message = Some(message);
             }
         }
     }
@@ -303,8 +434,8 @@ impl VelaApp {
         let Some(conv_id) = self.selected_conv_id.clone() else {
             return;
         };
-        let text = self.composer_input.read(cx).value();
-        let trimmed = text.trim().to_string();
+        let raw = self.composer_input.read(cx).value();
+        let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
@@ -317,7 +448,6 @@ impl VelaApp {
             });
         }
 
-        // Convert leading `@BotName ` mentions into structured OneBot At segments for AstrBot.
         let mut remaining = trimmed.as_str();
         if let Some(members) = self.members_by_group.get(&conv_id) {
             for member in members.iter().filter(|m| m.kind == SenderKind::Bot) {
@@ -345,51 +475,76 @@ impl VelaApp {
         cx.notify();
     }
 
-    fn create_group_from_input(&mut self, cx: &mut Context<Self>) {
-        let title = self.new_group_input.read(cx).value().trim().to_string();
+    fn run_message_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.search_input.read(cx).value().trim().to_string();
+        if q.is_empty() {
+            self.search_results.clear();
+        } else {
+            self.search_results = self.bridge.search_messages(&q, None, 20);
+        }
+        cx.notify();
+    }
+
+    fn confirm_create_group(&mut self, cx: &mut Context<Self>) {
+        let title = self.modal_group_name.read(cx).value().trim().to_string();
         if title.is_empty() {
             return;
         }
-        self.new_group_input.update(cx, |input, cx| input.clear(cx));
+        self.modal_group_name.update(cx, |i, cx| i.clear(cx));
+        self.active_modal = None;
         self.bridge.send(AppCommand::CreateGroup {
             title,
             bot_ids: vec![],
         });
+        self.toast_message = Some("群聊已创建".into());
         cx.notify();
     }
 
-    fn join_group_from_input(&mut self, cx: &mut Context<Self>) {
-        let ticket = self.join_ticket_input.read(cx).value().trim().to_string();
+    fn confirm_join_ticket(&mut self, cx: &mut Context<Self>) {
+        let ticket = self.modal_ticket_input.read(cx).value().trim().to_string();
         if ticket.is_empty() {
             return;
         }
-        self.join_ticket_input
-            .update(cx, |input, cx| input.clear(cx));
+        self.modal_ticket_input.update(cx, |i, cx| i.clear(cx));
+        self.active_modal = None;
         self.bridge.send(AppCommand::JoinGroupByTicket { ticket });
-        self.status_banner = Some("正在解析口令并连接 P2P 群聊...".into());
+        self.toast_message = Some("正在解析口令并连接 P2P 群聊...".into());
         cx.notify();
     }
 
-    fn run_message_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).value().trim().to_string();
-        if query.is_empty() {
-            self.search_results.clear();
-        } else {
-            self.search_results = self.bridge.search_messages(&query, None, 20);
+    fn confirm_save_bot(&mut self, cx: &mut Context<Self>) {
+        let name = self.bot_name_input.read(cx).value().trim().to_string();
+        let ws_url = self.bot_ws_input.read(cx).value().trim().to_string();
+        let token_raw = self.bot_token_input.read(cx).value().trim().to_string();
+        if name.is_empty() || ws_url.is_empty() {
+            self.toast_message = Some("请填写 Bot 名称和反向 WebSocket 地址".into());
+            cx.notify();
+            return;
         }
+        let access_token = if token_raw.is_empty() {
+            None
+        } else {
+            Some(token_raw)
+        };
+        let mut bot = BotConfig::new_astrbot_default("", 0, name, ws_url, access_token);
+        bot.trigger_mode = self.bot_trigger_mode;
+        self.active_modal = None;
+        self.bridge.send(AppCommand::UpsertBot(bot));
+        self.toast_message = Some("已保存配置并尝试连接 AstrBot".into());
         cx.notify();
     }
 
-    fn update_announcement_from_input(&mut self, cx: &mut Context<Self>) {
+    fn confirm_save_announcement(&mut self, cx: &mut Context<Self>) {
         let Some(gid) = self.selected_conv_id.clone() else {
             return;
         };
-        let text = self.announcement_input.read(cx).value().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        self.announcement_input
-            .update(cx, |input, cx| input.clear(cx));
+        let text = self
+            .modal_announcement_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.active_modal = None;
         self.bridge.send(AppCommand::ApplyGovernance {
             group_id: gid,
             action: GovernanceAction::UpdateGroupInfo {
@@ -397,7 +552,23 @@ impl VelaApp {
                 announcement: Some(text),
             },
         });
-        self.status_banner = Some("群公告已更新并广播".into());
+        self.toast_message = Some("群公告已更新".into());
+        cx.notify();
+    }
+
+    fn confirm_save_nickname(&mut self, cx: &mut Context<Self>) {
+        let nick = self
+            .modal_nickname_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if nick.is_empty() {
+            return;
+        }
+        self.active_modal = None;
+        self.bridge.send(AppCommand::UpdateProfile { nickname: nick });
+        self.toast_message = Some("昵称已更新".into());
         cx.notify();
     }
 
@@ -425,33 +596,10 @@ impl VelaApp {
         .detach();
     }
 
-    fn save_bot_from_form(&mut self, cx: &mut Context<Self>) {
-        let name = self.bot_name_input.read(cx).value().trim().to_string();
-        let ws_url = self.bot_ws_input.read(cx).value().trim().to_string();
-        let token_raw = self.bot_token_input.read(cx).value().trim().to_string();
-
-        if name.is_empty() || ws_url.is_empty() {
-            self.status_banner = Some("请填写 Bot 名称和反向 WebSocket 地址".into());
-            cx.notify();
-            return;
-        }
-
-        let access_token = if token_raw.is_empty() {
-            None
-        } else {
-            Some(token_raw)
-        };
-        let mut bot = BotConfig::new_astrbot_default("", 0, name, ws_url, access_token);
-        bot.trigger_mode = self.bot_trigger_mode;
-
-        self.bridge.send(AppCommand::UpsertBot(bot));
-        self.status_banner = Some("已保存 Bot 配置并尝试发起反向 WebSocket 连接".into());
-        cx.notify();
-    }
-
     fn select_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
         self.selected_conv_id = Some(conv_id.clone());
         self.reply_target = None;
+        self.show_plus_menu = false;
         if !self.messages_by_conv.contains_key(&conv_id) {
             let msgs = self.bridge.list_messages(&conv_id, 100);
             self.messages_by_conv.insert(conv_id.clone(), msgs);
@@ -460,134 +608,245 @@ impl VelaApp {
             let members = self.bridge.list_group_members(&conv_id);
             self.members_by_group.insert(conv_id.clone(), members);
         }
+        for (mid, rxns) in self.bridge.list_reactions(&conv_id) {
+            self.reactions_by_msg.insert(mid, rxns);
+        }
         self.bridge.send(AppCommand::MarkConversationRead {
             conversation_id: conv_id,
         });
         cx.notify();
     }
 
+    // ==================== COLUMN 1: 60PX MINIMAL SVG NAV RAIL ====================
     fn render_nav_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let avatar_char: String = self
-            .profile
-            .nickname
-            .chars()
-            .next()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "V".into());
+        let p = self.palette();
+        let avatar_char = first_char(&self.profile.nickname);
+        let has_unread = self.conversations.iter().any(|c| c.unread_count > 0);
 
         div()
-            .w(px(68.))
+            .w(px(60.))
+            .flex_shrink_0()
             .h_full()
-            .bg(rgb(0x0f172a))
+            .bg(p.rail_bg)
             .border_r_1()
-            .border_color(rgb(0x1e293b))
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
             .items_center()
-            .py(px(16.))
-            .gap(px(14.))
+            .justify_between()
+            .py(px(14.))
             .child(
                 div()
-                    .w(px(40.))
-                    .h(px(40.))
-                    .rounded(px(12.))
-                    .bg(rgb(0x4f46e5))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .text_color(rgb(0xffffff))
-                    .text_size(px(16.))
-                    .child(avatar_char),
-            )
-            .child(self.nav_button("消息", NavTab::Chat, cx))
-            .child(self.nav_button("Bot", NavTab::BotHub, cx))
-            .child(self.nav_button("日志", NavTab::ProtocolLogs, cx))
-            .child(
-                div()
-                    .mt_auto()
-                    .w(px(48.))
-                    .h(px(36.))
-                    .rounded(px(8.))
-                    .bg(rgb(0x1e293b))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(11.))
-                    .text_color(rgb(0xcbd5e1))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.dark_theme = !this.dark_theme;
-                            cx.notify();
-                        }),
+                    .gap(px(16.))
+                    // Top circular avatar with green online indicator
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(38.))
+                            .h(px(38.))
+                            .rounded_full()
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.show_plus_menu = false;
+                                    this.active_modal = Some(ActiveModal::Profile);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(avatar_char)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(-1.))
+                                    .bottom(px(-1.))
+                                    .w(px(11.))
+                                    .h(px(11.))
+                                    .rounded_full()
+                                    .bg(p.online_dot)
+                                    .border_2()
+                                    .border_color(p.rail_bg),
+                            ),
                     )
-                    .child(if self.dark_theme { "浅色" } else { "深色" }),
+                    // Primary 2 icon buttons: Chat & Bot Contacts
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.rail_icon_btn(
+                                "icons/chat.svg",
+                                self.active_tab == NavTab::Chat,
+                                has_unread,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.active_tab = NavTab::Chat;
+                                    this.show_plus_menu = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.rail_icon_btn(
+                                "icons/bot.svg",
+                                self.active_tab == NavTab::Bots,
+                                false,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.active_tab = NavTab::Bots;
+                                    this.show_plus_menu = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
             )
+            // Bottom single unified Settings icon
+            .child(self.rail_icon_btn(
+                "icons/settings.svg",
+                matches!(self.active_modal, Some(ActiveModal::Settings(_))),
+                false,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.show_plus_menu = false;
+                    this.active_modal = Some(ActiveModal::Settings(SettingsTab::Appearance));
+                    cx.notify();
+                }),
+            ))
     }
 
-    fn nav_button(
+    fn rail_icon_btn(
         &self,
-        label: &'static str,
-        tab: NavTab,
-        cx: &mut Context<Self>,
+        icon_path: &'static str,
+        active: bool,
+        dot: bool,
+        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
-        let active = self.active_tab == tab;
+        let p = self.palette();
         div()
-            .w(px(48.))
-            .h(px(42.))
+            .relative()
+            .w(px(40.))
+            .h(px(40.))
             .rounded(px(10.))
-            .bg(if active { rgb(0x312e81) } else { rgb(0x1e293b) })
-            .border_1()
-            .border_color(if active { rgb(0x6366f1) } else { rgb(0x1e293b) })
+            .bg(if active { p.accent_soft } else { rgba(0x00000000) })
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .text_size(px(12.))
-            .text_color(if active { rgb(0xe0e7ff) } else { rgb(0x94a3b8) })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    this.active_tab = tab;
-                    cx.notify();
-                }),
+            .on_mouse_down(MouseButton::Left, on_click)
+            .child(
+                svg()
+                    .path(icon_path)
+                    .size(px(20.))
+                    .text_color(if active { p.accent } else { p.text_secondary }),
             )
-            .child(label)
+            .when(dot, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded_full()
+                        .bg(rgb(0xef4444)),
+                )
+            })
     }
 
+    // ==================== COLUMN 2: 260PX CLEAN CONVERSATION LIST ====================
     fn render_conversation_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list_container = div().flex().flex_col().gap(px(4.)).p(px(8.));
+        let p = self.palette();
+        let search_query = self.search_input.read(cx).value().trim().to_lowercase();
+
+        let mut list = div().flex().flex_col().gap(px(2.)).p(px(8.));
+
+        if !self.search_results.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(px(11.))
+                    .text_color(p.accent_text)
+                    .child(format!("消息搜索命中 ({})", self.search_results.len())),
+            );
+            for hit in self.search_results.iter().take(6) {
+                let cid = hit.conversation_id.clone();
+                let snippet = format!(
+                    "{}: {}",
+                    hit.sender_name,
+                    MessageSegment::plain_preview(&hit.segments)
+                );
+                list = list.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(p.input_bg)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                this.select_conversation(cid.clone(), cx);
+                            }),
+                        )
+                        .overflow_hidden()
+                        .text_size(px(11.5))
+                        .text_color(p.text_secondary)
+                        .child(snippet),
+                );
+            }
+            list = list.child(div().h(px(1.)).my(px(6.)).bg(p.border_subtle));
+        }
 
         for conv in &self.conversations {
+            if !search_query.is_empty()
+                && !conv.title.to_lowercase().contains(&search_query)
+                && !conv
+                    .last_message_preview
+                    .to_lowercase()
+                    .contains(&search_query)
+            {
+                continue;
+            }
             let is_selected = self.selected_conv_id.as_deref() == Some(conv.id.as_str());
             let conv_id = conv.id.clone();
-            let badge = match (conv.kind, conv.group_mode) {
-                (ConversationKind::Group, GroupMode::P2p) => "P2P",
-                (ConversationKind::Group, GroupMode::Local) => "本地",
-                (ConversationKind::Private, _) => "私聊",
-            };
             let preview = if conv.last_message_preview.is_empty() {
                 "暂无消息".to_string()
             } else {
                 conv.last_message_preview.clone()
             };
+            let time_str = if conv.last_message_at > 0 {
+                format_short_time(conv.last_message_at)
+            } else {
+                String::new()
+            };
 
-            list_container = list_container.child(
+            list = list.child(
                 div()
                     .w_full()
-                    .p(px(10.))
-                    .rounded(px(8.))
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(9.))
+                    .rounded(px(10.))
                     .bg(if is_selected {
-                        rgb(0x1e293b)
+                        p.surface_active
                     } else {
-                        rgb(0x111827)
+                        rgba(0x00000000)
                     })
-                    .border_1()
-                    .border_color(if is_selected {
-                        rgb(0x4f46e5)
-                    } else {
-                        rgb(0x111827)
+                    .hover(|s| {
+                        if is_selected {
+                            s.bg(p.surface_active)
+                        } else {
+                            s.bg(p.surface_hover)
+                        }
                     })
                     .cursor_pointer()
                     .on_mouse_down(
@@ -597,192 +856,268 @@ impl VelaApp {
                         }),
                     )
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
+                    .items_center()
+                    .gap(px(10.))
                     .child(
                         div()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(avatar_color_for(&conv.id))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(rgb(0x312e81))
-                                            .text_size(px(10.))
-                                            .text_color(rgb(0xc7d2fe))
-                                            .child(badge),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(rgb(0xf8fafc))
-                                            .child(conv.title.clone()),
-                                    ),
-                            )
-                            .when(conv.unread_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(99.))
-                                        .bg(rgb(0xef4444))
-                                        .text_size(px(10.))
-                                        .text_color(rgb(0xffffff))
-                                        .child(conv.unread_count.to_string()),
-                                )
-                            }),
+                            .justify_center()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(first_char(&conv.title)),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0x94a3b8))
-                            .child(preview),
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_primary)
+                                                    .child(conv.title.clone()),
+                                            )
+                                            .when(conv.group_mode == GroupMode::P2p, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(4.))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.))
+                                                        .bg(p.accent_soft)
+                                                        .text_size(px(9.))
+                                                        .text_color(p.accent_text)
+                                                        .child("P2P"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_muted)
+                                            .child(time_str),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child(preview),
+                                    )
+                                    .when(conv.unread_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.5))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(rgb(0xef4444))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(0xffffff))
+                                                .child(conv.unread_count.to_string()),
+                                        )
+                                    }),
+                            ),
                     ),
             );
         }
 
         div()
-            .w(px(268.))
+            .relative()
+            .w(px(260.))
+            .flex_shrink_0()
             .h_full()
-            .bg(rgb(0x111827))
+            .bg(p.sidebar_bg)
             .border_r_1()
-            .border_color(rgb(0x1e293b))
+            .border_color(p.border)
             .flex()
             .flex_col()
+            // Single clean top bar: Pill Search + '+' button
             .child(
                 div()
-                    .p(px(12.))
+                    .h(px(56.))
+                    .flex_shrink_0()
+                    .px(px(12.))
                     .border_b_1()
-                    .border_color(rgb(0x1e293b))
+                    .border_color(p.border_subtle)
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(p.input_bg)
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap(px(6.))
                             .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .text_color(rgb(0xf8fafc))
-                                    .child("VelaChat"),
+                                svg()
+                                    .path("icons/search.svg")
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(p.text_muted),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0x64748b))
-                                    .child(format!("ID: {}", self.profile.numeric_id)),
-                            ),
-                    )
-                    .child(self.search_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(self.new_group_input.clone())
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(0x4f46e5))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                            this.create_group_from_input(cx);
-                                        }),
-                                    )
-                                    .child("+群"),
-                            ),
+                            .child(self.search_input.clone()),
                     )
                     .child(
                         div()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .flex_shrink_0()
+                            .rounded(px(8.))
+                            .bg(p.input_bg)
+                            .hover(|s| s.bg(p.surface_hover))
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .child(self.join_ticket_input.clone())
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(0x0f766e))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                            this.join_group_from_input(cx);
-                                        }),
-                                    )
-                                    .child("加入"),
-                            ),
-                    ),
-            )
-            .when(!self.search_results.is_empty(), |el| {
-                let mut res_list = div()
-                    .p(px(8.))
-                    .border_b_1()
-                    .border_color(rgb(0x334155))
-                    .bg(rgb(0x0f172a))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0x93c5fd))
-                            .child(format!("搜索命中 ({} 条)", self.search_results.len())),
-                    );
-                for hit in self.search_results.iter().take(6) {
-                    let cid = hit.conversation_id.clone();
-                    let snippet = format!(
-                        "{}: {}",
-                        hit.sender_name,
-                        MessageSegment::plain_preview(&hit.segments)
-                    );
-                    res_list = res_list.child(
-                        div()
-                            .p(px(6.))
-                            .rounded(px(6.))
-                            .bg(rgb(0x1e293b))
-                            .text_size(px(11.))
-                            .text_color(rgb(0xe2e8f0))
+                            .justify_center()
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.select_conversation(cid.clone(), cx);
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.show_plus_menu = !this.show_plus_menu;
+                                    cx.notify();
                                 }),
                             )
-                            .child(snippet),
-                    );
-                }
-                el.child(res_list)
-            })
+                            .child(
+                                svg()
+                                    .path("icons/plus.svg")
+                                    .size(px(15.))
+                                    .text_color(p.text_secondary),
+                            ),
+                    ),
+            )
+            // Scrollable conversations
             .child(
                 div()
                     .id("conv-list-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
-                    .child(list_container),
+                    .child(list),
             )
+            // Dropdown menu anchored under '+'
+            .when(self.show_plus_menu, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(50.))
+                        .right(px(12.))
+                        .w(px(172.))
+                        .py(px(6.))
+                        .rounded(px(12.))
+                        .bg(p.modal_bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .child(self.plus_menu_item(
+                            "icons/users.svg",
+                            "创建群聊",
+                            p.text_primary,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.show_plus_menu = false;
+                                this.active_modal = Some(ActiveModal::CreateGroup);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.plus_menu_item(
+                            "icons/link.svg",
+                            "口令加入 P2P 群",
+                            p.text_primary,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.show_plus_menu = false;
+                                this.active_modal = Some(ActiveModal::JoinTicket);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().h(px(1.)).my(px(4.)).bg(p.border_subtle))
+                        .child(self.plus_menu_item(
+                            "icons/bot.svg",
+                            "接入 AstrBot",
+                            p.accent_text,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.show_plus_menu = false;
+                                this.active_modal = Some(ActiveModal::AddBot);
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
     }
 
-    fn render_chat_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn plus_menu_item(
+        &self,
+        icon: &'static str,
+        label: &'static str,
+        color: gpui::Rgba,
+        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .w_full()
+            .px(px(12.))
+            .py(px(8.))
+            .hover(|s| s.bg(p.surface_hover))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_click)
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(svg().path(icon).size(px(14.)).text_color(color))
+            .child(div().text_size(px(12.5)).text_color(color).child(label))
+    }
+
+    // ==================== COLUMN 3: MAIN CHAT AREA (STRICT ZERO-OVERFLOW) ====================
+    fn render_chat_main(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
         let selected_conv = self
             .selected_conv_id
             .as_deref()
@@ -791,17 +1126,20 @@ impl VelaApp {
         let Some(conv) = selected_conv else {
             return div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
-                .bg(rgb(0x0b1120))
+                .bg(p.canvas_bg)
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0x64748b))
-                .child("请选择或创建一个本地群聊，开始接入 AstrBot")
+                .text_size(px(13.))
+                .text_color(p.text_muted)
+                .child("选择会话，或点击左上角 + 创建群聊 / 接入 AstrBot")
                 .into_any_element();
         };
 
         let conv_id = conv.id.clone();
+        let is_group = conv.kind == ConversationKind::Group;
         let messages = self
             .messages_by_conv
             .get(&conv.id)
@@ -815,29 +1153,42 @@ impl VelaApp {
 
         // Message stream
         let mut msg_list = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .p(px(16.));
+            .gap(px(14.))
+            .px(px(20.))
+            .py(px(16.));
 
         if messages.is_empty() {
             msg_list = msg_list.child(
                 div()
-                    .p(px(16.))
-                    .rounded(px(10.))
-                    .bg(rgb(0x111827))
-                    .border_1()
-                    .border_color(rgb(0x1e293b))
-                    .text_size(px(13.))
-                    .text_color(rgb(0x94a3b8))
-                    .child("还没有消息。前往左侧「Bot」页面连接你的 AstrBot（默认 ws://127.0.0.1:6199/ws），然后在右侧将 Bot 拉入本群即可开始对话。"),
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .py(px(24.))
+                    .child(
+                        div()
+                            .max_w(px(460.))
+                            .px(px(16.))
+                            .py(px(12.))
+                            .rounded(px(12.))
+                            .bg(p.surface_bg)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(12.5))
+                            .text_color(p.text_secondary)
+                            .child("还没有消息。点击左上角「+ → 接入 AstrBot」连接你的机器人，然后点击右侧「+ 拉入 Bot」即可开始群聊。"),
+                    ),
             );
         }
 
         for msg in &messages {
             let is_me = msg.sender_id == self.profile.id;
             let is_bot = msg.sender_kind == SenderKind::Bot;
-            let time_str = format_timestamp(msg.timestamp);
+            let time_str = format_short_time(msg.timestamp);
             let msg_clone = msg.clone();
             let recall_conv_id = conv_id.clone();
             let recall_msg_id = msg.id.clone();
@@ -853,316 +1204,443 @@ impl VelaApp {
                 .unwrap_or_default();
 
             let bubble_bg = if msg.status == MessageStatus::Recalled {
-                rgb(0x1e293b)
+                p.surface_hover
             } else if is_me {
-                rgb(0x4338ca)
-            } else if is_bot {
-                rgb(0x172554)
+                p.bubble_self_bg
             } else {
-                rgb(0x1e293b)
+                p.bubble_peer_bg
+            };
+            let bubble_fg = if msg.status == MessageStatus::Recalled {
+                p.text_muted
+            } else if is_me {
+                p.bubble_self_text
+            } else {
+                p.text_primary
             };
 
             let body_el = if msg.status == MessageStatus::Recalled {
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(p.text_muted)
                     .child("消息已撤回")
                     .into_any_element()
             } else {
-                self.render_message_segments(&msg.segments).into_any_element()
+                self.render_message_segments(&msg.segments, is_me)
+                    .into_any_element()
             };
 
-            msg_list = msg_list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .when(is_me, |el| el.items_end())
-                    .gap(px(4.))
-                    .child(
+            let avatar = div()
+                .w(px(34.))
+                .h(px(34.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(avatar_color_for(&msg.sender_id))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xffffff))
+                .child(first_char(&msg.sender_name));
+
+            let bubble = div()
+                .max_w(px(500.))
+                .min_w_0()
+                .overflow_hidden()
+                .px(px(13.))
+                .py(px(9.))
+                .rounded_tl(if is_me { px(12.) } else { px(4.) })
+                .rounded_tr(if is_me { px(4.) } else { px(12.) })
+                .rounded_bl(px(12.))
+                .rounded_br(px(12.))
+                .bg(bubble_bg)
+                .when(!is_me, |el| el.border_1().border_color(p.border_subtle))
+                .text_size(px(13.5))
+                .line_height(px(21.))
+                .text_color(bubble_fg)
+                .child(body_el);
+
+            let content_col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .when(is_me, |el| el.items_end())
+                .when(!is_me, |el| el.items_start())
+                .gap(px(4.))
+                .when(!is_me && is_group, |el| {
+                    el.child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0x94a3b8))
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
                                     .child(msg.sender_name.clone()),
                             )
-                            .when(is_bot, |el| {
-                                el.child(
+                            .when(is_bot, |el2| {
+                                el2.child(
                                     div()
                                         .px(px(5.))
-                                        .py(px(1.))
+                                        .py(px(0.5))
                                         .rounded(px(4.))
-                                        .bg(rgb(0x0ea5e9))
-                                        .text_size(px(9.))
-                                        .text_color(rgb(0x082f49))
+                                        .bg(p.accent_soft)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.accent_text)
                                         .child("BOT"),
                                 )
                             })
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .text_color(rgb(0x475569))
-                                    .child(time_str),
+                                    .text_color(p.text_muted)
+                                    .child(time_str.clone()),
                             ),
                     )
-                    .child(
-                        div()
-                            .max_w(px(560.))
-                            .px(px(12.))
-                            .py(px(9.))
-                            .rounded(px(10.))
-                            .bg(bubble_bg)
-                            .border_1()
-                            .border_color(if is_bot { rgb(0x1d4ed8) } else { rgb(0x334155) })
-                            .text_size(px(13.))
-                            .text_color(rgb(0xf8fafc))
-                            .child(body_el),
-                    )
-                    .when(!reactions.is_empty(), |el| {
-                        let mut counts: HashMap<String, usize> = HashMap::new();
-                        for r in &reactions {
-                            *counts.entry(r.emoji.clone()).or_insert(0) += 1;
-                        }
-                        let mut row = div().flex().items_center().gap(px(4.));
-                        for (emoji, cnt) in counts {
-                            row = row.child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(99.))
-                                    .bg(rgb(0x1e293b))
-                                    .border_1()
-                                    .border_color(rgb(0x334155))
-                                    .text_size(px(10.))
-                                    .text_color(rgb(0xe2e8f0))
-                                    .child(format!("{emoji} {cnt}")),
-                            );
-                        }
-                        el.child(row)
-                    })
-                    .when(msg.status != MessageStatus::Recalled, |el| {
-                        el.child(
+                })
+                .child(bubble)
+                .when(!reactions.is_empty(), |el| {
+                    let mut counts: HashMap<String, usize> = HashMap::new();
+                    for r in &reactions {
+                        *counts.entry(r.emoji.clone()).or_insert(0) += 1;
+                    }
+                    let mut row = div().flex().items_center().gap(px(4.));
+                    for (emoji, cnt) in counts {
+                        row = row.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .text_size(px(10.))
-                                .text_color(rgb(0x64748b))
-                                .child(
-                                    div()
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _: &MouseDownEvent, _, _| {
-                                                this.bridge.send(AppCommand::ToggleReaction {
-                                                    conversation_id: rxn_conv_id.clone(),
-                                                    message_id: rxn_msg_id.clone(),
-                                                    emoji: "👍".into(),
-                                                });
-                                            }),
-                                        )
-                                        .child("👍"),
-                                )
-                                .child(
-                                    div()
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                                this.reply_target = Some(msg_clone.clone());
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child("回复"),
-                                )
-                                .child(
-                                    div()
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_text.clone(),
-                                                ));
-                                                this.status_banner = Some("已复制消息内容".into());
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child("复制"),
-                                )
-                                .when(is_me, |el2| {
-                                    el2.child(
-                                        div()
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, _: &MouseDownEvent, _, cx| {
-                                                        this.bridge.send(
-                                                            AppCommand::RecallMessage {
-                                                                conversation_id: recall_conv_id
-                                                                    .clone(),
-                                                                message_id: recall_msg_id.clone(),
-                                                            },
-                                                        );
-                                                        cx.notify();
-                                                    },
-                                                ),
-                                            )
-                                            .child("撤回"),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _: &MouseDownEvent, _, _| {
-                                                this.bridge.send(AppCommand::DeleteMessageLocal {
-                                                    conversation_id: del_conv_id.clone(),
-                                                    message_id: del_msg_id.clone(),
-                                                });
-                                            }),
-                                        )
-                                        .child("删除"),
-                                ),
-                        )
-                    }),
-            );
-        }
-
-        // Quick @Bot pills in composer toolbar
-        let mut mention_bar = div().flex().items_center().gap(px(6.));
-        for m in members.iter().filter(|m| m.kind == SenderKind::Bot) {
-            let mention_str = format!("@{} ", m.nickname);
-            mention_bar = mention_bar.child(
-                div()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x1e293b))
-                    .border_1()
-                    .border_color(rgb(0x334155))
-                    .text_size(px(11.))
-                    .text_color(rgb(0x93c5fd))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.composer_input
-                                .update(cx, |input, cx| input.append_text(&mention_str, cx));
-                        }),
-                    )
-                    .child(format!("@{}", m.nickname)),
-            );
-        }
-
-        let main_chat = div()
-            .flex_1()
-            .h_full()
-            .bg(rgb(0x0b1120))
-            .flex()
-            .flex_col()
-            // Top bar
-            .child(
-                div()
-                    .h(px(54.))
-                    .px(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(0x1e293b))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(p.surface_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(px(10.5))
+                                .text_color(p.text_secondary)
+                                .child(format!("{emoji} {cnt}")),
+                        );
+                    }
+                    el.child(row)
+                })
+                .when(msg.status != MessageStatus::Recalled, |el| {
+                    el.child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(10.))
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
                             .child(
                                 div()
-                                    .text_size(px(15.))
-                                    .text_color(rgb(0xf8fafc))
-                                    .child(conv.title.clone()),
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                                            this.bridge.send(AppCommand::ToggleReaction {
+                                                conversation_id: rxn_conv_id.clone(),
+                                                message_id: rxn_msg_id.clone(),
+                                                emoji: "👍".into(),
+                                            });
+                                        }),
+                                    )
+                                    .child("👍"),
                             )
                             .child(
                                 div()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(0x1e293b))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(format!("号: {}", conv.numeric_id)),
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.reply_target = Some(msg_clone.clone());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("回复"),
+                            )
+                            .child(
+                                div()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.toast_message = Some("已复制消息内容".into());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("复制"),
+                            )
+                            .when(is_me, |el2| {
+                                el2.child(
+                                    div()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                this.bridge.send(AppCommand::RecallMessage {
+                                                    conversation_id: recall_conv_id.clone(),
+                                                    message_id: recall_msg_id.clone(),
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("撤回"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                                            this.bridge.send(AppCommand::DeleteMessageLocal {
+                                                conversation_id: del_conv_id.clone(),
+                                                message_id: del_msg_id.clone(),
+                                            });
+                                        }),
+                                    )
+                                    .child("删除"),
                             ),
                     )
+                });
+
+            let row = if is_me {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(content_col)
+                    .child(avatar)
+            } else {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(avatar)
+                    .child(content_col)
+            };
+            msg_list = msg_list.child(row);
+        }
+
+        // Quick @Bot pills in composer toolbar
+        let mut mention_pills = div().flex().items_center().gap(px(6.));
+        if is_group {
+            for m in members.iter().filter(|m| m.kind == SenderKind::Bot) {
+                let mention_str = format!("@{} ", m.nickname);
+                mention_pills = mention_pills.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(p.accent_soft)
+                        .text_size(px(11.))
+                        .text_color(p.accent_text)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                this.composer_input
+                                    .update(cx, |input, cx| input.append_text(&mention_str, cx));
+                            }),
+                        )
+                        .child(format!("@{}", m.nickname)),
+                );
+            }
+        }
+
+        let has_composer_text = !self.composer_input.read(cx).value().trim().is_empty();
+
+        let main_chat = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(p.canvas_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // Top Header (56px)
+            .child(
+                div()
+                    .h(px(56.))
+                    .flex_shrink_0()
+                    .px(px(20.))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded(px(6.))
-                            .bg(rgb(0x1e293b))
-                            .text_size(px(12.))
-                            .text_color(rgb(0xcbd5e1))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.show_right_drawer = !this.show_right_drawer;
-                                    cx.notify();
-                                }),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(conv.title.clone()),
                             )
-                            .child(if self.show_right_drawer {
-                                "收起成员栏"
-                            } else {
-                                "群成员 / Bot"
+                            .when(is_group, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.))
+                                        .text_color(p.text_muted)
+                                        .child(format!("({})", members.len())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(5.))
+                                        .bg(p.accent_soft)
+                                        .text_size(px(10.5))
+                                        .text_color(p.accent_text)
+                                        .child(if conv.group_mode == GroupMode::P2p {
+                                            "P2P 联机"
+                                        } else {
+                                            "本地群"
+                                        }),
+                                )
                             }),
-                    ),
+                    )
+                    .when(is_group, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .h(px(32.))
+                                        .rounded(px(8.))
+                                        .hover(|s| s.bg(p.surface_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                                this.active_modal = Some(ActiveModal::P2pTicket);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path("icons/link.svg")
+                                                .size(px(16.))
+                                                .text_color(p.text_secondary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .h(px(32.))
+                                        .rounded(px(8.))
+                                        .hover(|s| s.bg(p.surface_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                                this.show_right_drawer = !this.show_right_drawer;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path("icons/more.svg")
+                                                .size(px(17.))
+                                                .text_color(p.text_secondary),
+                                        ),
+                                ),
+                        )
+                    }),
             )
-            // Message viewport
+            // Scrollable Message Stream
             .child(
                 div()
                     .id("chat-msg-scroll")
                     .flex_1()
+                    .min_h_0()
                     .w_full()
+                    .min_w_0()
                     .overflow_y_scroll()
                     .child(msg_list),
             )
-            // Composer area
+            // Classic Modern QQ 156px Composer Panel
             .child(
                 div()
-                    .p(px(12.))
+                    .h(px(156.))
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(16.))
+                    .pt(px(8.))
+                    .pb(px(12.))
                     .border_t_1()
-                    .border_color(rgb(0x1e293b))
-                    .bg(rgb(0x0f172a))
+                    .border_color(p.border)
+                    .bg(p.canvas_bg)
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(4.))
+                    // Optional active reply quote bar
                     .when_some(self.reply_target.clone(), |el, target| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .px(px(10.))
-                                .py(px(5.))
+                                .py(px(4.))
                                 .rounded(px(6.))
-                                .bg(rgb(0x1e293b))
+                                .bg(p.surface_bg)
+                                .border_1()
+                                .border_color(p.border_subtle)
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .text_size(px(11.))
-                                .text_color(rgb(0x94a3b8))
-                                .child(format!(
-                                    "回复 {}: {}",
-                                    target.sender_name,
-                                    MessageSegment::plain_preview(&target.segments)
-                                ))
+                                .gap(px(8.))
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(format!(
+                                            "回复 {}: {}",
+                                            target.sender_name,
+                                            MessageSegment::plain_preview(&target.segments)
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
                                         .cursor_pointer()
-                                        .text_color(rgb(0xf87171))
+                                        .text_color(p.text_muted)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -1170,43 +1648,104 @@ impl VelaApp {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child("取消"),
+                                        .child("✕"),
                                 ),
                         )
                     })
-                    .child(mention_bar)
+                    // Composer Toolbar
                     .child(
                         div()
+                            .h(px(30.))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .justify_between()
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(0x1e293b))
-                                    .border_1()
-                                    .border_color(rgb(0x334155))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0x93c5fd))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                            this.pick_and_send_file(cx);
-                                        }),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded(px(6.))
+                                            .hover(|s| s.bg(p.surface_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                                    this.pick_and_send_file(cx);
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/image.svg")
+                                                    .size(px(16.))
+                                                    .text_color(p.text_secondary),
+                                            ),
                                     )
-                                    .child("图/文件"),
+                                    .child(
+                                        div()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded(px(6.))
+                                            .hover(|s| s.bg(p.surface_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                                    this.pick_and_send_file(cx);
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/folder.svg")
+                                                    .size(px(16.))
+                                                    .text_color(p.text_secondary),
+                                            ),
+                                    )
+                                    .child(mention_pills),
                             )
-                            .child(self.composer_input.clone())
                             .child(
                                 div()
-                                    .px(px(16.))
-                                    .py(px(8.))
+                                    .text_size(px(11.))
+                                    .text_color(p.text_muted)
+                                    .child("支持 Markdown · Enter 发送"),
+                            ),
+                    )
+                    // Spacious borderless composer input
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.composer_input.clone()),
+                    )
+                    // Bottom-right classic QQ blue Send button
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .px(px(20.))
+                                    .py(px(6.))
                                     .rounded(px(8.))
-                                    .bg(rgb(0x4f46e5))
-                                    .text_size(px(13.))
+                                    .bg(p.accent)
+                                    .opacity(if has_composer_text { 1.0 } else { 0.45 })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
                                     .on_mouse_down(
@@ -1222,33 +1761,24 @@ impl VelaApp {
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
+            .overflow_hidden()
             .flex()
             .child(main_chat)
-            .when(self.show_right_drawer && conv.kind == ConversationKind::Group, |el| {
+            .when(self.show_right_drawer && is_group, |el| {
                 el.child(self.render_group_drawer(conv, &members, cx))
             })
             .into_any_element()
     }
 
-    fn render_message_segments(&self, segments: &[MessageSegment]) -> impl IntoElement {
-        let mut container = div().flex().flex_col().gap(px(4.));
+    fn render_message_segments(&self, segments: &[MessageSegment], is_me: bool) -> impl IntoElement {
+        let p = self.palette();
+        let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(5.));
         for seg in segments {
             match seg {
                 MessageSegment::Text { text } => {
-                    if text.contains("```") {
-                        container = container.child(
-                            div()
-                                .p(px(8.))
-                                .rounded(px(6.))
-                                .bg(rgb(0x020617))
-                                .text_size(px(12.))
-                                .text_color(rgb(0x93c5fd))
-                                .child(text.clone()),
-                        );
-                    } else {
-                        container = container.child(div().child(text.clone()));
-                    }
+                    container = container.child(render_markdown(text, &p, is_me));
                 }
                 MessageSegment::At {
                     display,
@@ -1263,24 +1793,27 @@ impl VelaApp {
                     };
                     container = container.child(
                         div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .bg(rgb(0x1d4ed8))
-                            .text_size(px(11.))
-                            .text_color(rgb(0xe0f2fe))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_me { rgb(0xdbeafe) } else { p.accent_text })
                             .child(label),
                     );
                 }
                 MessageSegment::Reply { numeric_id, .. } => {
                     container = container.child(
                         div()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(4.))
-                            .bg(rgb(0x0f172a))
-                            .text_size(px(11.))
-                            .text_color(rgb(0x94a3b8))
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(if is_me { rgba(0xffffff24) } else { p.quote_bg })
+                            .border_l_2()
+                            .border_color(if is_me { rgb(0xffffff) } else { p.accent })
+                            .text_size(px(11.5))
+                            .text_color(if is_me {
+                                rgba(0xffffffdd)
+                            } else {
+                                p.text_secondary
+                            })
                             .child(format!("引用消息 #{}", numeric_id.unwrap_or(0))),
                     );
                 }
@@ -1298,7 +1831,7 @@ impl VelaApp {
                             img(local_path)
                                 .max_w(px(280.))
                                 .max_h(px(220.))
-                                .rounded(px(6.)),
+                                .rounded(px(8.)),
                         );
                     } else {
                         let label = filename
@@ -1308,57 +1841,47 @@ impl VelaApp {
                             .unwrap_or("image");
                         container = container.child(
                             div()
-                                .px(px(8.))
+                                .px(px(10.))
                                 .py(px(6.))
-                                .rounded(px(6.))
-                                .bg(rgb(0x0f172a))
-                                .border_1()
-                                .border_color(rgb(0x334155))
+                                .rounded(px(8.))
+                                .bg(p.input_bg)
                                 .text_size(px(12.))
-                                .text_color(rgb(0x38bdf8))
+                                .text_color(p.accent_text)
                                 .child(format!("[图片] {label}")),
                         );
                     }
                 }
                 MessageSegment::Forward { nodes } => {
                     let mut card = div()
-                        .p(px(8.))
+                        .p(px(9.))
                         .rounded(px(8.))
-                        .bg(rgb(0x0f172a))
-                        .border_1()
-                        .border_color(rgb(0x334155))
+                        .bg(if is_me { rgba(0xffffff20) } else { p.quote_bg })
                         .flex()
                         .flex_col()
                         .gap(px(3.))
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(rgb(0x93c5fd))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(format!("合并转发聊天记录 ({} 条)", nodes.len())),
                         );
                     for node in nodes.iter().take(4) {
-                        card = card.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(0xcbd5e1))
-                                .child(format!(
-                                    "{}: {}",
-                                    node.sender_name,
-                                    MessageSegment::plain_preview(&node.content)
-                                )),
-                        );
+                        card = card.child(div().text_size(px(11.5)).child(format!(
+                            "{}: {}",
+                            node.sender_name,
+                            MessageSegment::plain_preview(&node.content)
+                        )));
                     }
                     container = container.child(card);
                 }
                 MessageSegment::File { filename, size, .. } => {
                     container = container.child(
                         div()
-                            .px(px(8.))
+                            .px(px(10.))
                             .py(px(6.))
-                            .rounded(px(6.))
-                            .bg(rgb(0x0f172a))
+                            .rounded(px(8.))
+                            .bg(if is_me { rgba(0xffffff24) } else { p.quote_bg })
                             .text_size(px(12.))
-                            .text_color(rgb(0xfbbf24))
                             .child(format!("[文件] {filename} ({size} B)")),
                     );
                 }
@@ -1366,7 +1889,6 @@ impl VelaApp {
                     container = container.child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(0x94a3b8))
                             .child(MessageSegment::plain_preview(std::slice::from_ref(other))),
                     );
                 }
@@ -1375,75 +1897,114 @@ impl VelaApp {
         container
     }
 
+    // ==================== COLUMN 4: CLEAN 224PX GROUP DRAWER ====================
     fn render_group_drawer(
         &self,
         conv: &Conversation,
         members: &[GroupMember],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let group_id = conv.id.as_str();
-        let group_mode = conv.group_mode;
-        let gid_p2p = group_id.to_string();
-        let gid_sync = group_id.to_string();
-        let gid_pin = group_id.to_string();
-        let gid_export = group_id.to_string();
+        let p = self.palette();
+        let group_id = conv.id.clone();
+        let gid_pin = group_id.clone();
+        let gid_export = group_id.clone();
         let next_pinned = !conv.pinned;
-        let existing_ticket = self.group_tickets.get(group_id).cloned();
-        let p2p_label = if group_mode == GroupMode::P2p {
-            "复制 P2P 邀请口令"
+        let ann_text = if conv.announcement.is_empty() {
+            "暂无群公告，点击右上角编辑。".to_string()
         } else {
-            "开启 P2P 群联机"
+            conv.announcement.clone()
         };
-        let mut member_list = div().flex().flex_col().gap(px(6.));
+        let ann_init = conv.announcement.clone();
+
+        let mut member_list = div().flex().flex_col().gap(px(3.));
         for m in members {
             let is_bot = m.kind == SenderKind::Bot;
             let is_owner = m.role == MemberRole::Owner;
-            let gid = group_id.to_string();
-            let gid_poke = group_id.to_string();
-            let gid_ban = group_id.to_string();
-            let uid = m.user_id.clone();
+            let gid_poke = group_id.clone();
+            let gid_ban = group_id.clone();
+            let gid_rm = group_id.clone();
             let uid_poke = m.user_id.clone();
             let uid_ban = m.user_id.clone();
+            let uid_rm = m.user_id.clone();
+
             member_list = member_list.child(
                 div()
-                    .p(px(6.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x1e293b))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(6.))
+                    .py(px(5.))
+                    .rounded(px(8.))
+                    .hover(|s| s.bg(p.surface_hover))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(7.))
                             .child(
                                 div()
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(avatar_color_for(&m.user_id))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(first_char(&m.nickname)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(12.))
-                                    .text_color(rgb(0xf1f5f9))
+                                    .text_color(p.text_primary)
                                     .child(m.nickname.clone()),
                             )
+                            .when(is_owner, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(4.))
+                                        .rounded(px(3.))
+                                        .bg(p.owner_badge_bg)
+                                        .text_size(px(9.))
+                                        .text_color(p.owner_badge_text)
+                                        .child("群主"),
+                                )
+                            })
                             .when(is_bot, |el| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .px(px(4.))
                                         .rounded(px(3.))
-                                        .bg(rgb(0x0284c7))
+                                        .bg(p.accent_soft)
                                         .text_size(px(9.))
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(p.accent_text)
                                         .child("BOT"),
                                 )
                             }),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .text_color(rgb(0x93c5fd))
+                                    .text_color(p.text_muted)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1460,7 +2021,7 @@ impl VelaApp {
                                 el.child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(rgb(0xfbbf24))
+                                        .text_color(rgb(0xd97706))
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1481,14 +2042,14 @@ impl VelaApp {
                                 el.child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(rgb(0xf87171))
+                                        .text_color(rgb(0xef4444))
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _: &MouseDownEvent, _, _| {
                                                 this.bridge.send(AppCommand::RemoveBotFromGroup {
-                                                    group_id: gid.clone(),
-                                                    bot_id: uid.clone(),
+                                                    group_id: gid_rm.clone(),
+                                                    bot_id: uid_rm.clone(),
                                                 });
                                             }),
                                         )
@@ -1499,143 +2060,141 @@ impl VelaApp {
             );
         }
 
-        // Quick-add bots not yet in this group
-        let mut addable_bots = div().flex().flex_col().gap(px(6.));
-        for (bot, _) in &self.bots {
-            if members.iter().any(|m| m.user_id == bot.id) {
-                continue;
-            }
-            let gid = group_id.to_string();
-            let bid = bot.id.clone();
-            addable_bots = addable_bots.child(
-                div()
-                    .p(px(6.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x172554))
-                    .border_1()
-                    .border_color(rgb(0x1d4ed8))
-                    .text_size(px(11.))
-                    .text_color(rgb(0xbfdbfe))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, _| {
-                            this.bridge.send(AppCommand::AddBotToGroup {
-                                group_id: gid.clone(),
-                                bot_id: bid.clone(),
-                            });
-                        }),
-                    )
-                    .child(format!("+ 拉入 {}", bot.name)),
-            );
-        }
-
         div()
-            .w(px(236.))
+            .w(px(224.))
+            .flex_shrink_0()
             .h_full()
-            .bg(rgb(0x111827))
+            .bg(p.sidebar_bg)
             .border_l_1()
-            .border_color(rgb(0x1e293b))
-            .p(px(12.))
+            .border_color(p.border)
             .flex()
             .flex_col()
-            .gap(px(10.))
+            // Group announcement block (clean, click "编辑" to open modal)
             .child(
                 div()
-                    .p(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgb(0x0f172a))
-                    .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .p(px(14.))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0x94a3b8))
-                            .child(format!(
-                                "网络模式: {} ({})",
-                                if group_mode == GroupMode::P2p {
-                                    "P2P 联机群"
-                                } else {
-                                    "本地群"
-                                },
-                                self.bridge.transport_kind()
-                            )),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("群公告"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.accent_text)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.modal_announcement_input.update(cx, |i, cx| {
+                                                i.set_value(ann_init.clone(), cx);
+                                            });
+                                            this.active_modal = Some(ActiveModal::EditAnnouncement);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("编辑"),
+                            ),
                     )
                     .child(
                         div()
-                            .py(px(6.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .bg(rgb(0x0f766e))
-                            .text_size(px(11.))
-                            .text_color(rgb(0xffffff))
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(p.text_secondary)
+                            .child(ann_text),
+                    ),
+            )
+            // Members section
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(format!("群成员 ({})", members.len())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.accent_text)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                            this.active_modal = Some(ActiveModal::InviteBot);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("+ 拉入 Bot"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("drawer-members-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(member_list),
+                    ),
+            )
+            // Bottom clean quick actions
+            .child(
+                div()
+                    .p(px(12.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w_full()
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(p.accent_soft)
                             .flex()
                             .justify_center()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent_text)
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    if let Some(ticket) = existing_ticket.clone() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(ticket));
-                                        this.status_banner = Some("群邀请口令已复制到剪贴板".into());
-                                        cx.notify();
-                                    } else {
-                                        this.bridge.send(AppCommand::UpgradeGroupToP2p {
-                                            group_id: gid_p2p.clone(),
-                                        });
-                                    }
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.active_modal = Some(ActiveModal::P2pTicket);
+                                    cx.notify();
                                 }),
                             )
-                            .child(p2p_label),
-                    )
-                    .when(group_mode == GroupMode::P2p, |el| {
-                        el.child(
-                            div()
-                                .py(px(4.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .bg(rgb(0x1e293b))
-                                .text_size(px(11.))
-                                .text_color(rgb(0x93c5fd))
-                                .flex()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _, _| {
-                                        this.bridge.send(AppCommand::SyncGroupHistory {
-                                            group_id: gid_sync.clone(),
-                                        });
-                                    }),
-                                )
-                                .child("立即同步群历史"),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .p(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgb(0x0f172a))
-                    .border_1()
-                    .border_color(rgb(0x1e293b))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0x94a3b8))
-                            .child(if conv.announcement.is_empty() {
-                                "群公告：暂无".to_string()
+                            .child(if conv.group_mode == GroupMode::P2p {
+                                "复制 P2P 邀请口令"
                             } else {
-                                format!("群公告：{}", conv.announcement)
+                                "开启 P2P 群联机"
                             }),
                     )
-                    .child(self.announcement_input.clone())
                     .child(
                         div()
                             .flex()
@@ -1644,13 +2203,13 @@ impl VelaApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(0x1e293b))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(p.input_bg)
                                     .flex()
                                     .justify_center()
                                     .text_size(px(11.))
-                                    .text_color(rgb(0xcbd5e1))
+                                    .text_color(p.text_secondary)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1667,13 +2226,13 @@ impl VelaApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(0x1e293b))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(p.input_bg)
                                     .flex()
                                     .justify_center()
                                     .text_size(px(11.))
-                                    .text_color(rgb(0x93c5fd))
+                                    .text_color(p.text_secondary)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1682,227 +2241,480 @@ impl VelaApp {
                                                 this.bridge.export_conversation_markdown(&gid_export)
                                             {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(md));
-                                                this.status_banner =
-                                                    Some("已导出本群聊天记录 Markdown 到剪贴板".into());
+                                                this.toast_message =
+                                                    Some("已导出本群 Markdown 记录到剪贴板".into());
                                                 cx.notify();
                                             }
                                         }),
                                     )
-                                    .child("导出 MD"),
+                                    .child("导出记录"),
                             ),
                     ),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(0x94a3b8))
-                    .child(format!("群成员 ({})", members.len())),
-            )
-            .child(member_list)
-            .child(
-                div()
-                    .pt(px(8.))
-                    .border_t_1()
-                    .border_color(rgb(0x1e293b))
-                    .text_size(px(12.))
-                    .text_color(rgb(0x94a3b8))
-                    .child("可拉入的 Bot"),
-            )
-            .child(addable_bots)
     }
 
-    fn render_bot_hub(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bot_cards = div().flex().flex_col().gap(px(8.));
-        for (bot, state) in &self.bots {
-            let (dot_color, status_label): (u32, String) = match state {
-                BotConnectionState::Connected => (0x22c55e, "已连接".into()),
-                BotConnectionState::Connecting => (0xf59e0b, "连接中...".into()),
-                BotConnectionState::Disconnected => (0x64748b, "未连接".into()),
-                BotConnectionState::Error(e) => (0xef4444, format!("错误: {e}")),
-            };
-            let bid_toggle = bot.id.clone();
-            let bid_dm = bot.id.clone();
-            let bid_del = bot.id.clone();
-            let next_enabled = !bot.enabled;
+    // ==================== VIEW B: 2-PANE BOT CONTACTS HUB ====================
+    fn render_bot_contacts_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let mut bot_list = div().flex().flex_col().gap(px(3.)).p(px(8.));
 
-            bot_cards = bot_cards.child(
+        for (bot, state) in &self.bots {
+            let active = self.selected_bot_id.as_deref() == Some(bot.id.as_str());
+            let bid = bot.id.clone();
+            let (dot_color, sub_label): (u32, &'static str) = match state {
+                BotConnectionState::Connected => (0x10b981, "反向 WS 已连接"),
+                BotConnectionState::Connecting => (0xf59e0b, "连接中..."),
+                BotConnectionState::Disconnected => (0x9ca3af, "未连接"),
+                BotConnectionState::Error(_) => (0xef4444, "连接异常"),
+            };
+
+            bot_list = bot_list.child(
                 div()
-                    .p(px(12.))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(9.))
                     .rounded(px(10.))
-                    .bg(rgb(0x111827))
-                    .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .bg(if active {
+                        p.surface_active
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| {
+                        if active {
+                            s.bg(p.surface_active)
+                        } else {
+                            s.bg(p.surface_hover)
+                        }
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.selected_bot_id = Some(bid.clone());
+                            cx.notify();
+                        }),
+                    )
                     .flex()
-                    .flex_col()
-                    .gap(px(6.))
+                    .items_center()
+                    .gap(px(10.))
                     .child(
                         div()
+                            .relative()
+                            .w(px(38.))
+                            .h(px(38.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(avatar_color_for(&bot.id))
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(first_char(&bot.name))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .w(px(10.))
-                                            .h(px(10.))
-                                            .rounded(px(99.))
-                                            .bg(rgb(dot_color)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .text_color(rgb(0xf8fafc))
-                                            .child(bot.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(0x64748b))
-                                            .child(format!("ID: {}", bot.numeric_id)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(dot_color))
-                                    .child(status_label),
+                                    .absolute()
+                                    .right(px(-1.))
+                                    .bottom(px(-1.))
+                                    .w(px(10.))
+                                    .h(px(10.))
+                                    .rounded_full()
+                                    .bg(rgb(dot_color))
+                                    .border_2()
+                                    .border_color(p.sidebar_bg),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(0x94a3b8))
-                            .child(format!("反向 WS: {}", bot.ws_url)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .pt(px(4.))
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(0x312e81))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0xe0e7ff))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                            this.bridge.send(AppCommand::OpenPrivateBotChat {
-                                                bot_id: bid_dm.clone(),
-                                            });
-                                            this.active_tab = NavTab::Chat;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("发起私聊"),
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(bot.name.clone()),
                             )
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(0x1e293b))
                                     .text_size(px(11.))
-                                    .text_color(rgb(0xcbd5e1))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, _, _| {
-                                            this.bridge.send(AppCommand::SetBotEnabled {
-                                                bot_id: bid_toggle.clone(),
-                                                enabled: next_enabled,
-                                            });
-                                        }),
-                                    )
-                                    .child(if bot.enabled { "断开" } else { "连接" }),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(0x450a0a))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0xfca5a5))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, _, _| {
-                                            this.bridge.send(AppCommand::DeleteBot {
-                                                bot_id: bid_del.clone(),
-                                            });
-                                        }),
-                                    )
-                                    .child("删除"),
+                                    .text_color(p.text_muted)
+                                    .child(sub_label),
                             ),
                     ),
             );
         }
 
+        let detail = if let Some((bot, state)) = self
+            .selected_bot_id
+            .as_deref()
+            .and_then(|id| self.bots.iter().find(|(b, _)| b.id == id))
+            .or_else(|| self.bots.first())
+        {
+            let status_text = match state {
+                BotConnectionState::Connected => "在线".to_string(),
+                BotConnectionState::Connecting => "连接中...".to_string(),
+                BotConnectionState::Disconnected => "离线".to_string(),
+                BotConnectionState::Error(e) => format!("错误: {e}"),
+            };
+            let bid_dm = bot.id.clone();
+            let bid_toggle = bot.id.clone();
+            let bid_del = bot.id.clone();
+            let next_enabled = !bot.enabled;
+
+            div()
+                .w(px(440.))
+                .p(px(24.))
+                .rounded(px(16.))
+                .bg(p.surface_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .w(px(58.))
+                                .h(px(58.))
+                                .rounded_full()
+                                .bg(avatar_color_for(&bot.id))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(first_char(&bot.name)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(17.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(bot.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.text_muted)
+                                        .child(format!(
+                                            "OneBot ID: {}  ·  {}",
+                                            bot.numeric_id, status_text
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(14.))
+                        .rounded(px(12.))
+                        .bg(p.canvas_bg)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(div().text_color(p.text_muted).child("反向 WebSocket"))
+                                .child(div().text_color(p.text_primary).child(bot.ws_url.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(div().text_color(p.text_muted).child("群触发策略"))
+                                .child(div().text_color(p.text_primary).child(
+                                    match bot.trigger_mode {
+                                        BotTriggerMode::AllMessages => "接收全群消息",
+                                        BotTriggerMode::MentionOnly => "仅 @Bot 触发",
+                                        BotTriggerMode::Disabled => "已禁用",
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .py(px(9.))
+                                .rounded(px(10.))
+                                .bg(p.accent)
+                                .flex()
+                                .justify_center()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.bridge.send(AppCommand::OpenPrivateBotChat {
+                                            bot_id: bid_dm.clone(),
+                                        });
+                                        this.active_tab = NavTab::Chat;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("发消息"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .py(px(9.))
+                                .rounded(px(10.))
+                                .bg(p.input_bg)
+                                .flex()
+                                .justify_center()
+                                .text_size(px(12.5))
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                                        this.bridge.send(AppCommand::SetBotEnabled {
+                                            bot_id: bid_toggle.clone(),
+                                            enabled: next_enabled,
+                                        });
+                                    }),
+                                )
+                                .child(if bot.enabled { "断开连接" } else { "立即连接" }),
+                        )
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .py(px(9.))
+                                .rounded(px(10.))
+                                .bg(p.input_bg)
+                                .text_size(px(12.5))
+                                .text_color(rgb(0xef4444))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                                        this.bridge.send(AppCommand::DeleteBot {
+                                            bot_id: bid_del.clone(),
+                                        });
+                                    }),
+                                )
+                                .child("删除"),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(p.text_secondary)
+                        .child("还没有接入任何 Bot 实例"),
+                )
+                .child(
+                    div()
+                        .px(px(18.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(p.accent)
+                        .text_size(px(12.5))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.active_modal = Some(ActiveModal::AddBot);
+                                cx.notify();
+                            }),
+                        )
+                        .child("+ 接入 AstrBot"),
+                )
+                .into_any_element()
+        };
+
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
-            .bg(rgb(0x0b1120))
-            .p(px(24.))
             .flex()
-            .gap(px(24.))
-            // Left: Add AstrBot form
             .child(
                 div()
-                    .w(px(420.))
-                    .p(px(20.))
-                    .rounded(px(12.))
-                    .bg(rgb(0x111827))
-                    .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .w(px(260.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .bg(p.sidebar_bg)
+                    .border_r_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(56.))
+                            .px(px(14.))
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Bot 联系人"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(p.accent)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                            this.active_modal = Some(ActiveModal::AddBot);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("+ 接入"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("bot-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(bot_list),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(p.canvas_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+
+    // ==================== CENTERED MODALS (CREATE / JOIN / BOT / SETTINGS) ====================
+    fn render_modal(&self, modal: ActiveModal, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let (title, width, body): (&'static str, f32, AnyElement) = match modal {
+            ActiveModal::CreateGroup => (
+                "创建群聊",
+                400.,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(modal_label("群聊名称", p))
+                    .child(self.modal_group_name.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .pt(px(6.))
+                            .child(self.btn_secondary("取消", cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })))
+                            .child(self.btn_primary("创建", cx.listener(|this, _, _, cx| {
+                                this.confirm_create_group(cx);
+                            }))),
+                    )
+                    .into_any_element(),
+            ),
+            ActiveModal::JoinTicket => (
+                "通过口令加入 P2P 群",
+                440.,
+                div()
                     .flex()
                     .flex_col()
                     .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(16.))
-                            .text_color(rgb(0xf8fafc))
-                            .child("接入 AstrBot / OneBot v11 平台"),
+                            .text_size(px(12.))
+                            .text_color(p.text_secondary)
+                            .child("粘贴好友分享的 vela1:... 邀请口令，无需注册即可直连入群并同步历史记录。"),
                     )
+                    .child(self.modal_ticket_input.clone())
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(0x94a3b8))
-                            .child("在 AstrBot 管理面板中启用 aiocqhttp（反向 WebSocket），默认地址为 ws://127.0.0.1:6199/ws。"),
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .pt(px(6.))
+                            .child(self.btn_secondary("取消", cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })))
+                            .child(self.btn_primary("立即加入", cx.listener(|this, _, _, cx| {
+                                this.confirm_join_ticket(cx);
+                            }))),
                     )
-                    .child(field_label("Bot 显示名称"))
+                    .into_any_element(),
+            ),
+            ActiveModal::AddBot => (
+                "接入 AstrBot（OneBot v11）",
+                440.,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(modal_label("Bot 显示名称", p))
                     .child(self.bot_name_input.clone())
-                    .child(field_label("反向 WebSocket 地址"))
+                    .child(modal_label("反向 WebSocket 地址（AstrBot 默认 6199）", p))
                     .child(self.bot_ws_input.clone())
-                    .child(field_label("Access Token（可选）"))
+                    .child(modal_label("Access Token（可选）", p))
                     .child(self.bot_token_input.clone())
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .child(field_label("群消息触发策略："))
+                            .justify_between()
+                            .pt(px(2.))
+                            .child(modal_label("群聊触发策略", p))
                             .child(
                                 div()
                                     .px(px(10.))
                                     .py(px(4.))
                                     .rounded(px(6.))
-                                    .bg(rgb(0x1e293b))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0x93c5fd))
+                                    .bg(p.accent_soft)
+                                    .text_size(px(11.5))
+                                    .text_color(p.accent_text)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _, _, cx| {
                                             this.bot_trigger_mode = match this.bot_trigger_mode {
                                                 BotTriggerMode::AllMessages => {
                                                     BotTriggerMode::MentionOnly
@@ -1921,312 +2733,796 @@ impl VelaApp {
                     )
                     .child(
                         div()
-                            .mt(px(6.))
-                            .py(px(10.))
-                            .rounded(px(8.))
-                            .bg(rgb(0x4f46e5))
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.))
-                            .text_color(rgb(0xffffff))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.save_bot_from_form(cx);
-                                }),
-                            )
-                            .child("保存并连接"),
+                            .justify_end()
+                            .gap(px(8.))
+                            .pt(px(8.))
+                            .child(self.btn_secondary("取消", cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })))
+                            .child(self.btn_primary("保存并连接", cx.listener(|this, _, _, cx| {
+                                this.confirm_save_bot(cx);
+                            }))),
                     )
+                    .into_any_element(),
+            ),
+            ActiveModal::P2pTicket => {
+                let gid = self.selected_conv_id.clone().unwrap_or_default();
+                let ticket = self.group_tickets.get(&gid).cloned();
+                let gid_up = gid.clone();
+                let gid_sync = gid.clone();
+                let ticket_copy = ticket.clone();
+                (
+                    "P2P 群联机与邀请口令",
+                    460.,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.text_secondary)
+                                .child("无需中心服务器。复制口令发给好友，好友点击左上角「+ → 口令加入 P2P 群」即可一起聊天与 @AstrBot。"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .bg(p.input_bg)
+                                .text_size(px(11.5))
+                                .text_color(p.text_primary)
+                                .overflow_hidden()
+                                .child(
+                                    ticket
+                                        .clone()
+                                        .unwrap_or_else(|| "尚未开启 P2P 联机，点击下方按钮生成邀请口令。".into()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(4.))
+                                .child(self.btn_secondary(
+                                    "同步群历史",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.bridge.send(AppCommand::SyncGroupHistory {
+                                            group_id: gid_sync.clone(),
+                                        });
+                                        this.toast_message = Some("已发起增量历史同步".into());
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.btn_primary(
+                                    if ticket.is_some() {
+                                        "复制口令"
+                                    } else {
+                                        "开启联机并生成口令"
+                                    },
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(t) = ticket_copy.clone() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(t));
+                                            this.toast_message = Some("群邀请口令已复制到剪贴板".into());
+                                            this.active_modal = None;
+                                        } else {
+                                            this.bridge.send(AppCommand::UpgradeGroupToP2p {
+                                                group_id: gid_up.clone(),
+                                            });
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveModal::EditAnnouncement => (
+                "编辑群公告",
+                420.,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(self.modal_announcement_input.clone())
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .justify_end()
                             .gap(px(8.))
-                            .pt(px(6.))
+                            .child(self.btn_secondary("取消", cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })))
+                            .child(self.btn_primary("发布公告", cx.listener(|this, _, _, cx| {
+                                this.confirm_save_announcement(cx);
+                            }))),
+                    )
+                    .into_any_element(),
+            ),
+            ActiveModal::InviteBot => {
+                let gid = self.selected_conv_id.clone().unwrap_or_default();
+                let mut rows = div().flex().flex_col().gap(px(8.));
+                if self.bots.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text_secondary)
+                            .child("暂无已配置 Bot，请先通过左上角「+ → 接入 AstrBot」添加。"),
+                    );
+                } else {
+                    for (bot, _) in &self.bots {
+                        let gid_add = gid.clone();
+                        let bid = bot.id.clone();
+                        rows = rows.child(
+                            div()
+                                .p(px(10.))
+                                .rounded(px(10.))
+                                .bg(p.input_bg)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .w(px(30.))
+                                                .h(px(30.))
+                                                .rounded_full()
+                                                .bg(avatar_color_for(&bot.id))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(0xffffff))
+                                                .child(first_char(&bot.name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(p.text_primary)
+                                                .child(bot.name.clone()),
+                                        ),
+                                )
+                                .child(self.btn_primary(
+                                    "拉入",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.bridge.send(AppCommand::AddBotToGroup {
+                                            group_id: gid_add.clone(),
+                                            bot_id: bid.clone(),
+                                        });
+                                        this.active_modal = None;
+                                        this.toast_message = Some("已将 Bot 拉入当前群聊".into());
+                                        cx.notify();
+                                    }),
+                                )),
+                        );
+                    }
+                }
+                ("拉入 Bot 到当前群", 380., rows.into_any_element())
+            }
+            ActiveModal::Profile => {
+                let id_str = self.profile.numeric_id.to_string();
+                let node_short = self
+                    .bridge
+                    .node_id()
+                    .map(|id| id.chars().take(16).collect::<String>())
+                    .unwrap_or_else(|| "local-only".into());
+                (
+                    "个人名片",
+                    380.,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .w(px(48.))
+                                        .h(px(48.))
+                                        .rounded_full()
+                                        .bg(p.accent)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child(first_char(&self.profile.nickname)),
+                                )
+                                .child(
+                                    div()
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(self.profile.nickname.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "ID: {id_str}  ·  {}: {node_short}",
+                                                    self.bridge.transport_kind()
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(modal_label("修改显示昵称", p))
+                        .child(self.modal_nickname_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .pt(px(4.))
+                                .child(self.btn_secondary(
+                                    "复制数字 ID",
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            id_str.clone(),
+                                        ));
+                                        this.toast_message = Some("已复制数字 ID".into());
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.btn_primary(
+                                    "保存昵称",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_save_nickname(cx);
+                                    }),
+                                )),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveModal::Settings(tab) => ("设置", 640., self.render_settings_body(tab, cx)),
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(p.overlay_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.active_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(width))
+                    .rounded(px(16.))
+                    .bg(p.modal_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    // Stop backdrop click-through when clicking inside card
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(13.))
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .py(px(7.))
-                                    .rounded(px(8.))
-                                    .bg(if self.onebot_server_running {
-                                        rgb(0x15803d)
-                                    } else {
-                                        rgb(0x1e293b)
-                                    })
-                                    .flex()
-                                    .justify_center()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0xf8fafc))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _, _| {
-                                            let next = !this.onebot_server_running;
-                                            this.bridge.send(AppCommand::ConfigureOneBotServer(
-                                                OneBotServerConfig {
-                                                    enabled: next,
-                                                    bind_addr: "127.0.0.1:5700".into(),
-                                                    access_token: None,
-                                                    self_bot_id: None,
-                                                },
-                                            ));
-                                        }),
-                                    )
-                                    .child(if self.onebot_server_running {
-                                        format!(
-                                            "停止 HTTP/WS ({})",
-                                            self.onebot_server_addr.as_deref().unwrap_or("5700")
-                                        )
-                                    } else {
-                                        "启动本地 HTTP / 正向 WS (5700)".into()
-                                    }),
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(title),
                             )
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(0x1e293b))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0x93c5fd))
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .rounded(px(6.))
+                                    .hover(|s| s.bg(p.surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                            if let Some(bak) = this.bridge.export_identity_backup()
-                                            {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    bak,
-                                                ));
-                                                this.status_banner = Some(
-                                                    "已复制 Ed25519 身份备份 JSON 到剪贴板，请妥善保管".into(),
-                                                );
-                                                cx.notify();
-                                            }
+                                            this.active_modal = None;
+                                            cx.notify();
                                         }),
                                     )
-                                    .child("备份身份"),
+                                    .child(
+                                        svg()
+                                            .path("icons/close.svg")
+                                            .size(px(13.))
+                                            .text_color(p.text_muted),
+                                    ),
                             ),
                     )
-                    .child(
-                        div()
-                            .pt(px(8.))
-                            .text_size(px(11.))
-                            .text_color(rgb(0x64748b))
-                            .child(format!(
-                                "本机媒体代理：{}  |  P2P 节点：{}",
-                                self.bridge.media_base_url(),
-                                self.bridge
-                                    .node_id()
-                                    .map(|id| id.chars().take(12).collect::<String>())
-                                    .unwrap_or_else(|| "local-only".into())
-                            )),
-                    ),
-            )
-            // Right: Configured bots list
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .text_color(rgb(0xf8fafc))
-                            .child(format!("已配置 Bot 实例 ({})", self.bots.len())),
-                    )
-                    .child(bot_cards),
+                    .child(div().p(px(18.)).child(body)),
             )
     }
 
-    fn render_protocol_logs(&self) -> impl IntoElement {
-        let mut list = div().flex().flex_col().gap(px(6.));
-        for entry in self.protocol_logs.iter().rev().take(60) {
-            let (dir_tag, tag_bg): (&'static str, u32) = match entry.direction {
-                ProtocolDirection::Outbound => ("OUT", 0x1d4ed8),
-                ProtocolDirection::Inbound => ("IN ", 0x15803d),
-            };
-            list = list.child(
+    fn render_settings_body(&self, tab: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let nav_tabs = [
+            (SettingsTab::Appearance, "外观与通知"),
+            (SettingsTab::OneBot, "OneBot 服务"),
+            (SettingsTab::ProtocolDebug, "协议调试台"),
+            (SettingsTab::IdentityAbout, "身份与关于"),
+        ];
+
+        let mut left = div().w(px(126.)).flex_shrink_0().flex().flex_col().gap(px(4.));
+        for (t, label) in nav_tabs {
+            let active = tab == t;
+            left = left.child(
                 div()
-                    .p(px(8.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x111827))
-                    .border_1()
-                    .border_color(rgb(0x1e293b))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(tag_bg))
-                                    .text_size(px(10.))
-                                    .text_color(rgb(0xffffff))
-                                    .child(dir_tag),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(format!(
-                                        "{}  [{}]",
-                                        format_timestamp(entry.timestamp),
-                                        entry.bot_id
-                                    )),
-                            ),
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(if active {
+                        p.accent_soft
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_size(px(12.5))
+                    .text_color(if active {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.active_modal = Some(ActiveModal::Settings(t));
+                            cx.notify();
+                        }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0xe2e8f0))
-                            .child(entry.payload.clone()),
-                    ),
+                    .child(label),
             );
         }
 
+        let right: AnyElement = match tab {
+            SettingsTab::Appearance => div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child("主题模式（默认跟随系统）"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(self.theme_option_btn("跟随系统", ThemeMode::System, cx))
+                                .child(self.theme_option_btn("浅色模式", ThemeMode::Light, cx))
+                                .child(self.theme_option_btn("深色模式", ThemeMode::Dark, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(p.input_bg)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child("系统原生桌面通知"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.text_muted)
+                                        .child("收到新消息或戳一戳时弹出系统通知提醒"),
+                                ),
+                        )
+                        .child(self.btn_primary(
+                            if self.notifications_enabled {
+                                "已开启"
+                            } else {
+                                "已关闭"
+                            },
+                            cx.listener(|this, _, _, cx| {
+                                this.notifications_enabled = !this.notifications_enabled;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element(),
+            SettingsTab::OneBot => div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(p.input_bg)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child("本地 HTTP / 正向 WS 服务"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.text_muted)
+                                        .child(
+                                            self.onebot_server_addr
+                                                .clone()
+                                                .unwrap_or_else(|| "127.0.0.1:5700（仅回环监听）".into()),
+                                        ),
+                                ),
+                        )
+                        .child(self.btn_primary(
+                            if self.onebot_server_running {
+                                "停止服务"
+                            } else {
+                                "启动服务"
+                            },
+                            cx.listener(|this, _, _, _| {
+                                let next = !this.onebot_server_running;
+                                this.bridge.send(AppCommand::ConfigureOneBotServer(
+                                    OneBotServerConfig {
+                                        enabled: next,
+                                        bind_addr: "127.0.0.1:5700".into(),
+                                        access_token: None,
+                                        self_bot_id: None,
+                                    },
+                                ));
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(p.input_bg)
+                        .text_size(px(11.5))
+                        .text_color(p.text_secondary)
+                        .child(format!(
+                            "本机回环媒体代理：{}（用于向本机 AstrBot 交付本地/P2P 图片）",
+                            self.bridge.media_base_url()
+                        )),
+                )
+                .into_any_element(),
+            SettingsTab::ProtocolDebug => {
+                let mut logs = div().flex().flex_col().gap(px(6.));
+                if self.protocol_logs.is_empty() {
+                    logs = logs.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text_muted)
+                            .child("暂无 OneBot 协议通信日志。接入 AstrBot 后此处实时展示原始 JSON 帧。"),
+                    );
+                } else {
+                    for entry in self.protocol_logs.iter().rev().take(40) {
+                        let (tag, bg): (&'static str, u32) = match entry.direction {
+                            ProtocolDirection::Outbound => ("OUT", 0x0099ff),
+                            ProtocolDirection::Inbound => ("IN ", 0x16a34a),
+                        };
+                        logs = logs.child(
+                            div()
+                                .p(px(8.))
+                                .rounded(px(8.))
+                                .bg(p.input_bg)
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .px(px(5.))
+                                                .rounded(px(4.))
+                                                .bg(rgb(bg))
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(0xffffff))
+                                                .child(tag),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "{} [{}]",
+                                                    format_short_time(entry.timestamp),
+                                                    entry.bot_id
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.text_secondary)
+                                        .child(entry.payload.clone()),
+                                ),
+                        );
+                    }
+                }
+                div()
+                    .id("settings-proto-scroll")
+                    .h(px(280.))
+                    .overflow_y_scroll()
+                    .child(logs)
+                    .into_any_element()
+            }
+            SettingsTab::IdentityAbout => div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(p.input_bg)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child("Ed25519 本地身份备份"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.text_muted)
+                                        .child("导出密钥对 JSON 以便换机恢复身份"),
+                                ),
+                        )
+                        .child(self.btn_primary(
+                            "复制备份",
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(bak) = this.bridge.export_identity_backup() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(bak));
+                                    this.toast_message =
+                                        Some("身份备份 JSON 已复制到剪贴板，请妥善保管".into());
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(p.input_bg)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child("关于 VelaChat 与合规声明"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(18.))
+                                .text_color(p.text_secondary)
+                                .child("VelaChat 为纯本地开源桌面客户端与 OneBot v11 协议适配工具，不提供开发者托管的中心聊天服务器，不包含任何商业 IM 逆向代码；用户自行连接的第三方网络节点与大模型内容责任由使用者自行承担。"),
+                        ),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .gap(px(16.))
+            .min_h(px(280.))
+            .child(left)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(16.))
+                    .border_l_1()
+                    .border_color(p.border_subtle)
+                    .child(right),
+            )
+            .into_any_element()
+    }
+
+    fn theme_option_btn(
+        &self,
+        label: &'static str,
+        mode: ThemeMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let active = self.theme_mode == mode;
         div()
             .flex_1()
-            .h_full()
-            .bg(rgb(0x0b1120))
-            .p(px(20.))
+            .py(px(8.))
+            .rounded(px(10.))
+            .bg(if active { p.accent_soft } else { p.input_bg })
+            .border_1()
+            .border_color(if active { p.accent } else { rgba(0x00000000) })
             .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .text_size(px(16.))
-                    .text_color(rgb(0xf8fafc))
-                    .child("OneBot v11 原始协议调试台（最近 60 条）"),
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(if active { p.accent_text } else { p.text_primary })
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_theme_mode(mode, cx);
+                }),
             )
-            .child(
-                div()
-                    .id("proto-log-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
+            .child(label)
+    }
+
+    fn btn_primary(
+        &self,
+        label: &'static str,
+        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .px(px(14.))
+            .py(px(7.))
+            .rounded(px(8.))
+            .bg(p.accent)
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(0xffffff))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_click)
+            .child(label)
+    }
+
+    fn btn_secondary(
+        &self,
+        label: &'static str,
+        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .px(px(14.))
+            .py(px(7.))
+            .rounded(px(8.))
+            .bg(p.input_bg)
+            .text_size(px(12.))
+            .text_color(p.text_secondary)
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_click)
+            .child(label)
     }
 }
 
 impl Render for VelaApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let body = match self.active_tab {
             NavTab::Chat => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
+                .overflow_hidden()
                 .flex()
                 .child(self.render_conversation_sidebar(cx))
                 .child(self.render_chat_main(cx))
                 .into_any_element(),
-            NavTab::BotHub => self.render_bot_hub(cx).into_any_element(),
-            NavTab::ProtocolLogs => self.render_protocol_logs().into_any_element(),
-        };
-
-        let root_bg = if self.dark_theme {
-            rgb(0x0b1120)
-        } else {
-            rgb(0xe2e8f0)
-        };
-        let root_fg = if self.dark_theme {
-            rgb(0xf1f5f9)
-        } else {
-            rgb(0x0f172a)
+            NavTab::Bots => self.render_bot_contacts_view(cx),
         };
 
         div()
+            .relative()
             .w_full()
             .h_full()
-            .bg(root_bg)
-            .text_color(root_fg)
+            .overflow_hidden()
+            .bg(p.canvas_bg)
+            .text_color(p.text_primary)
             .flex()
-            .flex_col()
-            .when(self.show_disclaimer, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(14.))
-                        .py(px(6.))
-                        .bg(rgb(0x1e1b4b))
-                        .border_b_1()
-                        .border_color(rgb(0x312e81))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(11.))
-                        .text_color(rgb(0xc7d2fe))
-                        .child("VelaChat 为纯本地开源客户端与 OneBot v11 适配工具，不提供中心服务器，外部 Bot/大模型内容责任由使用者自行承担。")
-                        .child(
-                            div()
-                                .cursor_pointer()
-                                .text_color(rgb(0x93c5fd))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                        this.show_disclaimer = false;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child("知道了"),
-                        ),
-                )
+            .child(self.render_nav_rail(cx))
+            .child(body)
+            .when_some(self.active_modal, |el, modal| {
+                el.child(self.render_modal(modal, cx))
             })
-            .when_some(self.status_banner.clone(), |el, msg| {
+            .when_some(self.toast_message.clone(), |el, msg| {
                 el.child(
                     div()
-                        .w_full()
-                        .px(px(14.))
-                        .py(px(6.))
-                        .bg(rgb(0x172554))
+                        .absolute()
+                        .bottom(px(18.))
+                        .left_0()
+                        .right_0()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(11.))
-                        .text_color(rgb(0xbfdbfe))
-                        .child(msg)
+                        .justify_center()
                         .child(
                             div()
+                                .px(px(16.))
+                                .py(px(8.))
+                                .rounded_full()
+                                .bg(rgba(0x0f172ae6))
+                                .text_size(px(12.))
+                                .text_color(rgb(0xffffff))
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                        this.status_banner = None;
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toast_message = None;
                                         cx.notify();
                                     }),
                                 )
-                                .child("关闭"),
+                                .child(format!("{msg}  ✕")),
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .child(self.render_nav_rail(cx))
-                    .child(body),
-            )
     }
 }
 
-fn field_label(text: &'static str) -> impl IntoElement {
+fn modal_label(text: &'static str, p: ThemePalette) -> impl IntoElement {
     div()
         .text_size(px(12.))
-        .text_color(rgb(0xcbd5e1))
+        .text_color(p.text_secondary)
         .child(SharedString::from(text))
 }
 
-fn format_timestamp(ms: i64) -> String {
+fn first_char(s: &str) -> String {
+    s.chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "V".into())
+}
+
+fn format_short_time(ms: i64) -> String {
     DateTime::from_timestamp_millis(ms)
-        .map(|dt| dt.with_timezone(&Local).format("%H:%M:%S").to_string())
+        .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
         .unwrap_or_default()
 }
