@@ -12,11 +12,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use vela_protocol::{
-    BotConfig, BotConnectionState, ChatMessage, Conversation, ConversationKind, MemberRole,
-    ProtocolDirection, ProtocolLogEntry,
+    BotConfig, BotConnectionState, BotProtocolMode, ChatMessage, Conversation, ConversationKind,
+    MemberRole, OneBotServerConfig, ProtocolDirection, ProtocolLogEntry,
 };
 
 use crate::codec::to_onebot_segments;
+use crate::server::OneBotHttpWsServer;
 
 #[derive(Debug, Deserialize)]
 pub struct OneBotApiRequest {
@@ -76,7 +77,14 @@ impl OneBotGateway {
         let bot_id = config.id.clone();
 
         let task = tokio::spawn(async move {
-            run_reverse_ws_loop(config, rx, callbacks).await;
+            match config.protocol_mode {
+                BotProtocolMode::ReverseWs => {
+                    run_reverse_ws_loop(config, rx, callbacks).await;
+                }
+                BotProtocolMode::ForwardWs | BotProtocolMode::HttpApi => {
+                    run_server_bot_loop(config, rx, callbacks).await;
+                }
+            }
         });
 
         let mut guard = self.sessions.lock().await;
@@ -336,6 +344,69 @@ fn build_ws_request(
         );
     }
     Ok(req)
+}
+
+fn normalize_bind_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .unwrap_or(trimmed);
+    stripped.split('/').next().unwrap_or("127.0.0.1:5700").to_string()
+}
+
+async fn run_server_bot_loop(
+    config: BotConfig,
+    mut outbound_rx: mpsc::UnboundedReceiver<String>,
+    callbacks: Arc<dyn OneBotCallbacks>,
+) {
+    callbacks.on_status_changed(config.id.clone(), BotConnectionState::Connecting);
+    let bind_addr = normalize_bind_addr(&config.ws_url);
+    let srv_cfg = OneBotServerConfig {
+        enabled: true,
+        bind_addr: bind_addr.clone(),
+        access_token: config.access_token.clone(),
+        self_bot_id: Some(config.id.clone()),
+    };
+    let server = match OneBotHttpWsServer::start(
+        &srv_cfg,
+        config.id.clone(),
+        config.numeric_id,
+        Arc::clone(&callbacks),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            callbacks.on_status_changed(
+                config.id.clone(),
+                BotConnectionState::Error(format!("bind {bind_addr} failed: {err}")),
+            );
+            return;
+        }
+    };
+
+    callbacks.on_status_changed(config.id.clone(), BotConnectionState::Connected);
+    let lifecycle = json!({
+        "time": Utc::now().timestamp(),
+        "self_id": config.numeric_id,
+        "post_type": "meta_event",
+        "meta_event_type": "lifecycle",
+        "sub_type": "enable",
+        "bind_addr": server.addr().to_string(),
+    })
+    .to_string();
+    log_frame(&callbacks, &config.id, ProtocolDirection::Outbound, &lifecycle);
+
+    while let Some(payload) = outbound_rx.recv().await {
+        log_frame(&callbacks, &config.id, ProtocolDirection::Outbound, &payload);
+        server.push_event(payload);
+    }
+
+    server.shutdown();
+    callbacks.on_status_changed(config.id.clone(), BotConnectionState::Disconnected);
 }
 
 fn log_frame(

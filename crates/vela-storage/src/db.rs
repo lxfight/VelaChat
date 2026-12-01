@@ -6,9 +6,10 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use vela_protocol::{
-    BotConfig, BotTriggerMode, ChatMessage, Conversation, ConversationKind, GroupMember,
-    GroupMode, GroupModerationState, IdentityBackup, LocalKeypair, MemberRole, MessageReaction,
-    MessageSegment, MessageStatus, SenderKind, UserProfile, deterministic_numeric_id,
+    AppSettings, BotConfig, BotProtocolMode, ChatMessage, Conversation, ConversationKind,
+    GroupMember, GroupMode, GroupModerationState, IdentityBackup, LocalKeypair, MemberRole,
+    MessageReaction, MessageSegment, MessageStatus, SenderKind, UserPresence, UserProfile,
+    deterministic_numeric_id,
 };
 
 use crate::blobs::{BlobError, BlobMeta, BlobStore};
@@ -90,6 +91,8 @@ impl Storage {
                     secret_hex TEXT NOT NULL,
                     numeric_id INTEGER NOT NULL,
                     nickname TEXT NOT NULL,
+                    bio TEXT NOT NULL DEFAULT '',
+                    presence TEXT NOT NULL DEFAULT 'online',
                     avatar_blob TEXT,
                     created_at INTEGER NOT NULL
                 );
@@ -107,7 +110,9 @@ impl Storage {
                     numeric_id INTEGER NOT NULL UNIQUE,
                     kind TEXT NOT NULL,
                     title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
                     announcement TEXT NOT NULL DEFAULT '',
+                    avatar_blob TEXT,
                     group_mode TEXT NOT NULL DEFAULT 'local',
                     pinned INTEGER NOT NULL DEFAULT 0,
                     muted INTEGER NOT NULL DEFAULT 0,
@@ -160,13 +165,19 @@ impl Storage {
                     id TEXT PRIMARY KEY,
                     numeric_id INTEGER NOT NULL UNIQUE,
                     name TEXT NOT NULL,
+                    bio TEXT NOT NULL DEFAULT '',
+                    avatar_blob TEXT,
+                    protocol_mode TEXT NOT NULL DEFAULT 'reverse_ws',
                     ws_url TEXT NOT NULL,
                     access_token TEXT,
                     enabled INTEGER NOT NULL DEFAULT 1,
-                    trigger_mode TEXT NOT NULL DEFAULT 'all_messages',
-                    respond_to_other_bots INTEGER NOT NULL DEFAULT 0,
-                    max_bot_hops INTEGER NOT NULL DEFAULT 2,
+                    stream_enabled INTEGER NOT NULL DEFAULT 1,
                     heartbeat_interval_ms INTEGER NOT NULL DEFAULT 15000
+                );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    settings_json TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS blobs (
@@ -211,9 +222,18 @@ impl Storage {
                     plain_text
                 );
 
-                INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '2');
+                INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '3');
                 ",
             )?;
+            ensure_column(conn, "local_identity", "bio", "TEXT NOT NULL DEFAULT ''")?;
+            ensure_column(conn, "local_identity", "presence", "TEXT NOT NULL DEFAULT 'online'")?;
+            ensure_column(conn, "conversations", "description", "TEXT NOT NULL DEFAULT ''")?;
+            ensure_column(conn, "conversations", "avatar_blob", "TEXT")?;
+            ensure_column(conn, "bots", "bio", "TEXT NOT NULL DEFAULT ''")?;
+            ensure_column(conn, "bots", "avatar_blob", "TEXT")?;
+            ensure_column(conn, "bots", "protocol_mode", "TEXT NOT NULL DEFAULT 'reverse_ws'")?;
+            ensure_column(conn, "bots", "stream_enabled", "INTEGER NOT NULL DEFAULT 1")?;
+            ensure_column(conn, "group_members", "avatar_blob", "TEXT")?;
             Ok(())
         })
     }
@@ -225,7 +245,7 @@ impl Storage {
         self.with_conn(|conn| {
             let existing = conn
                 .query_row(
-                    "SELECT public_hex, secret_hex, numeric_id, nickname, avatar_blob
+                    "SELECT public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob
                      FROM local_identity WHERE singleton = 1",
                     [],
                     |row| {
@@ -233,7 +253,9 @@ impl Storage {
                         let secret_hex: String = row.get(1)?;
                         let numeric_id: i64 = row.get(2)?;
                         let nickname: String = row.get(3)?;
-                        let avatar_blob: Option<String> = row.get(4)?;
+                        let bio: String = row.get(4)?;
+                        let presence_s: String = row.get(5)?;
+                        let avatar_blob: Option<String> = row.get(6)?;
                         Ok((
                             LocalKeypair {
                                 secret_hex,
@@ -243,6 +265,9 @@ impl Storage {
                                 id: public_hex,
                                 numeric_id,
                                 nickname,
+                                bio,
+                                presence: str_to_enum::<UserPresence>(&presence_s)
+                                    .unwrap_or(UserPresence::Online),
                                 avatar_blob,
                                 kind: SenderKind::Human,
                                 online: true,
@@ -260,14 +285,16 @@ impl Storage {
             let numeric_id = resolve_numeric_id_inner(conn, "user", &keypair.public_hex)?;
             let now = Utc::now().timestamp_millis();
             conn.execute(
-                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, avatar_blob, created_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5)",
+                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, '', 'online', NULL, ?5)",
                 params![keypair.public_hex, keypair.secret_hex, numeric_id, default_nickname, now],
             )?;
             let profile = UserProfile {
                 id: keypair.public_hex.clone(),
                 numeric_id,
                 nickname: default_nickname.to_string(),
+                bio: String::new(),
+                presence: UserPresence::Online,
                 avatar_blob: None,
                 kind: SenderKind::Human,
                 online: true,
@@ -276,21 +303,37 @@ impl Storage {
         })
     }
 
-    pub fn update_nickname(&self, nickname: &str) -> Result<UserProfile, StorageError> {
+    pub fn update_profile(
+        &self,
+        nickname: &str,
+        bio: &str,
+        presence: UserPresence,
+        avatar_blob: Option<&str>,
+    ) -> Result<UserProfile, StorageError> {
+        let presence_str = enum_to_str(&presence)?;
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE local_identity SET nickname = ?1 WHERE singleton = 1",
-                params![nickname],
+                "UPDATE local_identity
+                 SET nickname = ?1,
+                     bio = ?2,
+                     presence = ?3,
+                     avatar_blob = CASE WHEN ?4 IS NULL THEN avatar_blob WHEN ?4 = '' THEN NULL ELSE ?4 END
+                 WHERE singleton = 1",
+                params![nickname, bio, presence_str, avatar_blob],
             )?;
             let profile = conn.query_row(
-                "SELECT public_hex, numeric_id, nickname, avatar_blob FROM local_identity WHERE singleton = 1",
+                "SELECT public_hex, numeric_id, nickname, bio, presence, avatar_blob FROM local_identity WHERE singleton = 1",
                 [],
                 |row| {
+                    let presence_s: String = row.get(4)?;
                     Ok(UserProfile {
                         id: row.get(0)?,
                         numeric_id: row.get(1)?,
                         nickname: row.get(2)?,
-                        avatar_blob: row.get(3)?,
+                        bio: row.get(3)?,
+                        presence: str_to_enum::<UserPresence>(&presence_s)
+                            .unwrap_or(UserPresence::Online),
+                        avatar_blob: row.get(5)?,
                         kind: SenderKind::Human,
                         online: true,
                     })
@@ -298,6 +341,11 @@ impl Storage {
             )?;
             Ok(profile)
         })
+    }
+
+    pub fn update_nickname(&self, nickname: &str) -> Result<UserProfile, StorageError> {
+        let cur = self.load_or_create_identity(nickname)?.1;
+        self.update_profile(nickname, &cur.bio, cur.presence, cur.avatar_blob.as_deref())
     }
 
     pub fn resolve_numeric_id(&self, namespace: &str, raw_id: &str) -> Result<i64, StorageError> {
@@ -325,11 +373,13 @@ impl Storage {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO conversations
-                 (id, numeric_id, kind, title, announcement, group_mode, pinned, muted, unread_count, has_mention, last_message_preview, last_message_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 (id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted, unread_count, has_mention, last_message_preview, last_message_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
+                    description = excluded.description,
                     announcement = excluded.announcement,
+                    avatar_blob = COALESCE(excluded.avatar_blob, conversations.avatar_blob),
                     group_mode = excluded.group_mode,
                     pinned = excluded.pinned,
                     muted = excluded.muted,
@@ -342,7 +392,9 @@ impl Storage {
                     conv.numeric_id,
                     enum_to_str(&conv.kind)?,
                     conv.title,
+                    conv.description,
                     conv.announcement,
+                    conv.avatar_blob,
                     enum_to_str(&conv.group_mode)?,
                     conv.pinned as i32,
                     conv.muted as i32,
@@ -360,7 +412,7 @@ impl Storage {
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, StorageError> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
                         unread_count, has_mention, last_message_preview, last_message_at, created_at
                  FROM conversations WHERE id = ?1",
                 params![id],
@@ -377,7 +429,7 @@ impl Storage {
     ) -> Result<Option<Conversation>, StorageError> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
                         unread_count, has_mention, last_message_preview, last_message_at, created_at
                  FROM conversations WHERE numeric_id = ?1",
                 params![numeric_id],
@@ -391,7 +443,7 @@ impl Storage {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
                         unread_count, has_mention, last_message_preview, last_message_at, created_at
                  FROM conversations
                  ORDER BY pinned DESC, last_message_at DESC, created_at DESC",
@@ -412,7 +464,7 @@ impl Storage {
                 params![id],
             )?;
             conn.query_row(
-                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
                         unread_count, has_mention, last_message_preview, last_message_at, created_at
                  FROM conversations WHERE id = ?1",
                 params![id],
@@ -427,11 +479,12 @@ impl Storage {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO group_members
-                 (group_id, user_id, numeric_id, nickname, card, kind, role, online)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 (group_id, user_id, numeric_id, nickname, card, avatar_blob, kind, role, online)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(group_id, user_id) DO UPDATE SET
                     nickname = excluded.nickname,
                     card = excluded.card,
+                    avatar_blob = COALESCE(excluded.avatar_blob, group_members.avatar_blob),
                     role = excluded.role,
                     online = excluded.online",
                 params![
@@ -440,6 +493,7 @@ impl Storage {
                     member.numeric_id,
                     member.nickname,
                     member.card,
+                    member.avatar_blob,
                     enum_to_str(&member.kind)?,
                     enum_to_str(&member.role)?,
                     member.online as i32,
@@ -462,7 +516,7 @@ impl Storage {
     pub fn list_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT group_id, user_id, numeric_id, nickname, card, kind, role, online
+                "SELECT group_id, user_id, numeric_id, nickname, card, avatar_blob, kind, role, online
                  FROM group_members WHERE group_id = ?1
                  ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, nickname ASC",
             )?;
@@ -570,6 +624,85 @@ impl Storage {
         })
     }
 
+    pub fn update_message_content(
+        &self,
+        message_id: &str,
+        segments: &[MessageSegment],
+        status: MessageStatus,
+    ) -> Result<Option<ChatMessage>, StorageError> {
+        let segments_json = serde_json::to_string(segments)?;
+        let plain_text = MessageSegment::plain_preview(segments);
+        let status_s = enum_to_str(&status)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE messages SET segments_json = ?1, plain_text = ?2, status = ?3 WHERE id = ?4",
+                params![segments_json, plain_text, status_s, message_id],
+            )?;
+            let updated = conn
+                .query_row(
+                    "SELECT id, numeric_id, conversation_id, sender_id, sender_numeric_id, sender_name,
+                            sender_kind, segments_json, status, hop_count, origin_bot_id, timestamp, signature
+                     FROM messages WHERE id = ?1",
+                    params![message_id],
+                    row_to_message,
+                )
+                .optional()?;
+            if let Some(ref msg) = updated {
+                conn.execute(
+                    "DELETE FROM messages_fts WHERE message_id = ?1",
+                    params![msg.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages_fts (message_id, conversation_id, sender_name, plain_text)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![msg.id, msg.conversation_id, msg.sender_name, plain_text],
+                )?;
+                let preview = if plain_text.is_empty() {
+                    "[消息]".to_string()
+                } else {
+                    plain_text.clone()
+                };
+                conn.execute(
+                    "UPDATE conversations SET last_message_preview = ?1 WHERE id = ?2 AND last_message_at <= ?3",
+                    params![preview, msg.conversation_id, msg.timestamp],
+                )?;
+            }
+            Ok(updated)
+        })
+    }
+
+    pub fn clear_conversation_messages(&self, conversation_id: &str) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM messages_fts WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            conn.execute(
+                "UPDATE conversations SET last_message_preview = '', unread_count = 0, has_mention = 0 WHERE id = ?1",
+                params![conversation_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_conversation(&self, conversation_id: &str) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM messages_fts WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            conn.execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                params![conversation_id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn get_message(&self, message_id: &str) -> Result<Option<ChatMessage>, StorageError> {
         self.with_conn(|conn| {
             conn.query_row(
@@ -625,31 +758,73 @@ impl Storage {
         })
     }
 
+    pub fn list_messages_before(
+        &self,
+        conversation_id: &str,
+        before_timestamp: i64,
+        before_numeric_id: i32,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, numeric_id, conversation_id, sender_id, sender_numeric_id, sender_name,
+                        sender_kind, segments_json, status, hop_count, origin_bot_id, timestamp, signature
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND (timestamp < ?2 OR (timestamp = ?2 AND numeric_id < ?3))
+                 ORDER BY timestamp DESC, numeric_id DESC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    conversation_id,
+                    before_timestamp,
+                    before_numeric_id,
+                    limit as i64
+                ],
+                row_to_message,
+            )?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
     pub fn upsert_bot(&self, bot: &BotConfig) -> Result<(), StorageError> {
+        let normalized_avatar = bot
+            .avatar_blob
+            .as_deref()
+            .filter(|s| !s.is_empty());
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO bots
-                 (id, numeric_id, name, ws_url, access_token, enabled, trigger_mode, respond_to_other_bots, max_bot_hops, heartbeat_interval_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 (id, numeric_id, name, bio, avatar_blob, protocol_mode, ws_url, access_token, enabled, stream_enabled, heartbeat_interval_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
+                    numeric_id = excluded.numeric_id,
                     name = excluded.name,
+                    bio = excluded.bio,
+                    avatar_blob = excluded.avatar_blob,
+                    protocol_mode = excluded.protocol_mode,
                     ws_url = excluded.ws_url,
                     access_token = excluded.access_token,
                     enabled = excluded.enabled,
-                    trigger_mode = excluded.trigger_mode,
-                    respond_to_other_bots = excluded.respond_to_other_bots,
-                    max_bot_hops = excluded.max_bot_hops,
+                    stream_enabled = excluded.stream_enabled,
                     heartbeat_interval_ms = excluded.heartbeat_interval_ms",
                 params![
                     bot.id,
                     bot.numeric_id,
                     bot.name,
+                    bot.bio,
+                    normalized_avatar,
+                    enum_to_str(&bot.protocol_mode)?,
                     bot.ws_url,
                     bot.access_token,
                     bot.enabled as i32,
-                    enum_to_str(&bot.trigger_mode)?,
-                    bot.respond_to_other_bots as i32,
-                    bot.max_bot_hops as i32,
+                    bot.stream_enabled as i32,
                     bot.heartbeat_interval_ms as i64,
                 ],
             )?;
@@ -668,8 +843,8 @@ impl Storage {
     pub fn get_bot(&self, bot_id: &str) -> Result<Option<BotConfig>, StorageError> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, numeric_id, name, ws_url, access_token, enabled, trigger_mode,
-                        respond_to_other_bots, max_bot_hops, heartbeat_interval_ms
+                "SELECT id, numeric_id, name, bio, avatar_blob, protocol_mode, ws_url, access_token,
+                        enabled, stream_enabled, heartbeat_interval_ms
                  FROM bots WHERE id = ?1",
                 params![bot_id],
                 row_to_bot,
@@ -682,8 +857,8 @@ impl Storage {
     pub fn list_bots(&self) -> Result<Vec<BotConfig>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, numeric_id, name, ws_url, access_token, enabled, trigger_mode,
-                        respond_to_other_bots, max_bot_hops, heartbeat_interval_ms
+                "SELECT id, numeric_id, name, bio, avatar_blob, protocol_mode, ws_url, access_token,
+                        enabled, stream_enabled, heartbeat_interval_ms
                  FROM bots ORDER BY name ASC",
             )?;
             let rows = stmt.query_map([], row_to_bot)?;
@@ -692,6 +867,33 @@ impl Storage {
                 out.push(item?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn update_member_profile_everywhere(
+        &self,
+        user_id: &str,
+        nickname: &str,
+        avatar_blob: Option<&str>,
+    ) -> Result<Vec<String>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT group_id FROM group_members WHERE user_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![user_id], |row| row.get::<_, String>(0))?;
+            let mut groups = Vec::new();
+            for g in rows {
+                groups.push(g?);
+            }
+            conn.execute(
+                "UPDATE group_members
+                 SET nickname = ?1,
+                     card = CASE WHEN card = '' OR card = nickname THEN ?1 ELSE card END,
+                     avatar_blob = CASE WHEN ?2 IS NULL THEN avatar_blob WHEN ?2 = '' THEN NULL ELSE ?2 END
+                 WHERE user_id = ?3",
+                params![nickname, avatar_blob, user_id],
+            )?;
+            Ok(groups)
         })
     }
 
@@ -861,8 +1063,8 @@ impl Storage {
             let numeric_id = resolve_numeric_id_inner(conn, "user", &backup.keypair.public_hex)?;
             let now = Utc::now().timestamp_millis();
             conn.execute(
-                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, avatar_blob, created_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5)
+                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, '', 'online', NULL, ?5)
                  ON CONFLICT(singleton) DO UPDATE SET
                     public_hex = excluded.public_hex,
                     secret_hex = excluded.secret_hex,
@@ -880,6 +1082,8 @@ impl Storage {
                 id: backup.keypair.public_hex.clone(),
                 numeric_id,
                 nickname: backup.nickname.clone(),
+                bio: String::new(),
+                presence: UserPresence::Online,
                 avatar_blob: None,
                 kind: SenderKind::Human,
                 online: true,
@@ -907,7 +1111,7 @@ impl Storage {
                 )?;
             }
             conn.query_row(
-                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
                         unread_count, has_mention, last_message_preview, last_message_at, created_at
                  FROM conversations WHERE id = ?1",
                 params![conv_id],
@@ -922,7 +1126,9 @@ impl Storage {
         &self,
         group_id: &str,
         title: Option<&str>,
+        description: Option<&str>,
         announcement: Option<&str>,
+        avatar_blob: Option<&str>,
     ) -> Result<Option<Conversation>, StorageError> {
         self.with_conn(|conn| {
             if let Some(t) = title {
@@ -931,14 +1137,27 @@ impl Storage {
                     params![t, group_id],
                 )?;
             }
+            if let Some(d) = description {
+                conn.execute(
+                    "UPDATE conversations SET description = ?1 WHERE id = ?2",
+                    params![d, group_id],
+                )?;
+            }
             if let Some(a) = announcement {
                 conn.execute(
                     "UPDATE conversations SET announcement = ?1 WHERE id = ?2",
                     params![a, group_id],
                 )?;
             }
+            if let Some(av) = avatar_blob {
+                let val: Option<&str> = if av.is_empty() { None } else { Some(av) };
+                conn.execute(
+                    "UPDATE conversations SET avatar_blob = ?1 WHERE id = ?2",
+                    params![val, group_id],
+                )?;
+            }
             conn.query_row(
-                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
                         unread_count, has_mention, last_message_preview, last_message_at, created_at
                  FROM conversations WHERE id = ?1",
                 params![group_id],
@@ -1194,6 +1413,64 @@ impl Storage {
         }
         Ok(to_delete.len())
     }
+
+    pub fn total_blob_bytes(&self) -> Result<u64, StorageError> {
+        self.with_conn(|conn| {
+            let sum: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM blobs",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(sum.max(0) as u64)
+        })
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT settings_json FROM app_settings WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(json_str) => Ok(serde_json::from_str(&json_str).unwrap_or_default()),
+                None => Ok(AppSettings::default()),
+            }
+        })
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        let json_str = serde_json::to_string(settings)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO app_settings (singleton, settings_json) VALUES (1, ?1)
+                 ON CONFLICT(singleton) DO UPDATE SET settings_json = excluded.settings_json",
+                params![json_str],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl_type: &str,
+) -> Result<(), StorageError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for c in cols {
+        if c? == column {
+            return Ok(());
+        }
+    }
+    let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {ddl_type}");
+    conn.execute(&alter, [])?;
+    Ok(())
 }
 
 fn resolve_numeric_id_inner(
@@ -1246,36 +1523,39 @@ fn str_to_enum<T: serde::de::DeserializeOwned>(raw: &str) -> rusqlite::Result<T>
 
 fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     let kind_s: String = row.get(2)?;
-    let mode_s: String = row.get(5)?;
+    let mode_s: String = row.get(7)?;
     Ok(Conversation {
         id: row.get(0)?,
         numeric_id: row.get(1)?,
         kind: str_to_enum::<ConversationKind>(&kind_s)?,
         title: row.get(3)?,
-        announcement: row.get(4)?,
+        description: row.get(4)?,
+        announcement: row.get(5)?,
+        avatar_blob: row.get(6)?,
         group_mode: str_to_enum::<GroupMode>(&mode_s)?,
-        pinned: row.get::<_, i32>(6)? != 0,
-        muted: row.get::<_, i32>(7)? != 0,
-        unread_count: row.get::<_, u32>(8)?,
-        has_mention: row.get::<_, i32>(9)? != 0,
-        last_message_preview: row.get(10)?,
-        last_message_at: row.get(11)?,
-        created_at: row.get(12)?,
+        pinned: row.get::<_, i32>(8)? != 0,
+        muted: row.get::<_, i32>(9)? != 0,
+        unread_count: row.get::<_, u32>(10)?,
+        has_mention: row.get::<_, i32>(11)? != 0,
+        last_message_preview: row.get(12)?,
+        last_message_at: row.get(13)?,
+        created_at: row.get(14)?,
     })
 }
 
 fn row_to_group_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
-    let kind_s: String = row.get(5)?;
-    let role_s: String = row.get(6)?;
+    let kind_s: String = row.get(6)?;
+    let role_s: String = row.get(7)?;
     Ok(GroupMember {
         group_id: row.get(0)?,
         user_id: row.get(1)?,
         numeric_id: row.get(2)?,
         nickname: row.get(3)?,
         card: row.get(4)?,
+        avatar_blob: row.get(5)?,
         kind: str_to_enum::<SenderKind>(&kind_s)?,
         role: str_to_enum::<MemberRole>(&role_s)?,
-        online: row.get::<_, i32>(7)? != 0,
+        online: row.get::<_, i32>(8)? != 0,
     })
 }
 
@@ -1315,17 +1595,19 @@ fn row_to_p2p_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupP2pMeta> {
 }
 
 fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotConfig> {
-    let trigger_s: String = row.get(6)?;
+    let proto_s: String = row.get(5)?;
     Ok(BotConfig {
         id: row.get(0)?,
         numeric_id: row.get(1)?,
         name: row.get(2)?,
-        ws_url: row.get(3)?,
-        access_token: row.get(4)?,
-        enabled: row.get::<_, i32>(5)? != 0,
-        trigger_mode: str_to_enum::<BotTriggerMode>(&trigger_s)?,
-        respond_to_other_bots: row.get::<_, i32>(7)? != 0,
-        max_bot_hops: row.get::<_, i32>(8)? as u8,
-        heartbeat_interval_ms: row.get::<_, i64>(9)? as u64,
+        bio: row.get(3)?,
+        avatar_blob: row.get(4)?,
+        protocol_mode: str_to_enum::<BotProtocolMode>(&proto_s)
+            .unwrap_or(BotProtocolMode::ReverseWs),
+        ws_url: row.get(6)?,
+        access_token: row.get(7)?,
+        enabled: row.get::<_, i32>(8)? != 0,
+        stream_enabled: row.get::<_, i32>(9)? != 0,
+        heartbeat_interval_ms: row.get::<_, i64>(10)? as u64,
     })
 }

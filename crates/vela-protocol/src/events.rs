@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::bot::{BotConfig, BotConnectionState, OneBotServerConfig, ProtocolLogEntry};
 use crate::model::{
-    ChatMessage, Conversation, GroupMember, MemberRole, MessageReaction, MessageSegment,
-    MessageStatus, UserProfile,
+    AppSettings, ChatMessage, Conversation, GroupMember, MemberRole, MessageReaction,
+    MessageSegment, MessageStatus, UserPresence, UserProfile,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -11,7 +11,11 @@ use crate::model::{
 pub enum GovernanceAction {
     UpdateGroupInfo {
         title: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
         announcement: Option<String>,
+        #[serde(default)]
+        avatar_blob: Option<String>,
     },
     SetMemberRole {
         target_user_id: String,
@@ -69,6 +73,9 @@ pub enum AppCommand {
     },
     UpdateProfile {
         nickname: String,
+        bio: String,
+        presence: UserPresence,
+        avatar_blob: Option<String>,
     },
     ImportBlobFile {
         conversation_id: String,
@@ -92,6 +99,12 @@ pub enum AppCommand {
         conversation_id: String,
         message_id: String,
     },
+    ClearConversationMessages {
+        conversation_id: String,
+    },
+    DeleteConversation {
+        conversation_id: String,
+    },
     ToggleReaction {
         conversation_id: String,
         message_id: String,
@@ -106,6 +119,10 @@ pub enum AppCommand {
         action: GovernanceAction,
     },
     ConfigureOneBotServer(OneBotServerConfig),
+    SaveSettings(AppSettings),
+    PruneBlobsLru {
+        max_mb: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,9 +135,16 @@ pub enum UiEvent {
     ProfileUpdated(UserProfile),
     ConversationUpdated(Conversation),
     MessageAppended(ChatMessage),
+    MessageUpdated(ChatMessage),
     MessageDeleted {
         conversation_id: String,
         message_id: String,
+    },
+    ConversationCleared {
+        conversation_id: String,
+    },
+    ConversationDeleted {
+        conversation_id: String,
     },
     MessageStatusUpdated {
         conversation_id: String,
@@ -161,6 +185,7 @@ pub enum UiEvent {
         running: bool,
         bind_addr: Option<String>,
     },
+    SettingsUpdated(AppSettings),
     ProtocolLog(ProtocolLogEntry),
     ErrorNotice {
         message: String,

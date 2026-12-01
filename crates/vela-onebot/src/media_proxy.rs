@@ -55,6 +55,14 @@ async fn serve_blob(
             if let Ok(hv) = HeaderValue::from_str(&mime) {
                 headers.insert(header::CONTENT_TYPE, hv);
             }
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
             (StatusCode::OK, headers, bytes).into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "blob not found").into_response(),

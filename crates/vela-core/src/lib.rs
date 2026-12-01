@@ -12,11 +12,11 @@ use vela_onebot::{
     parse_forward_nodes, parse_onebot_message, to_onebot_segments,
 };
 use vela_protocol::{
-    AppCommand, BotConfig, BotConnectionState, BotTriggerMode, ChatMessage, Conversation,
+    AppCommand, AppSettings, BotConfig, BotConnectionState, ChatMessage, Conversation,
     ConversationKind, GovernanceAction, GroupInviteTicket, GroupMember, GroupMode,
     GroupModerationState, IdentityBackup, LocalKeypair, MemberRole, MessageReaction,
     MessageSegment, MessageStatus, OneBotServerConfig, ProtocolLogEntry, SenderKind, UiEvent,
-    UserProfile, WireEnvelope,
+    UserPresence, UserProfile, WireEnvelope,
 };
 use vela_storage::{BlobMeta, GroupP2pMeta, Storage};
 use vela_transport::{ImTransport, IrohTransport, LocalTransport};
@@ -49,12 +49,20 @@ impl CoreConfig {
     }
 }
 
+struct ActiveStream {
+    message_id: String,
+    numeric_id: i32,
+    conversation_id: String,
+    accumulated_text: String,
+}
+
 struct CoreInner {
     storage: Storage,
     transport: Arc<dyn ImTransport>,
     keypair: LocalKeypair,
     profile: RwLock<UserProfile>,
     bot_states: RwLock<HashMap<String, BotConnectionState>>,
+    active_streams: Mutex<HashMap<String, ActiveStream>>,
     events_tx: broadcast::Sender<UiEvent>,
     gateway: RwLock<Option<OneBotGateway>>,
     onebot_server: Mutex<Option<OneBotHttpWsServer>>,
@@ -127,6 +135,7 @@ impl VelaCore {
             keypair,
             profile: RwLock::new(profile),
             bot_states: RwLock::new(initial_states),
+            active_streams: Mutex::new(HashMap::new()),
             events_tx,
             gateway: RwLock::new(None),
             onebot_server: Mutex::new(None),
@@ -216,6 +225,29 @@ impl VelaCore {
         Ok(self.inner.storage.list_messages(conversation_id, limit)?)
     }
 
+    pub fn list_messages_before(
+        &self,
+        conversation_id: &str,
+        before_timestamp: i64,
+        before_numeric_id: i32,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        Ok(self.inner.storage.list_messages_before(
+            conversation_id,
+            before_timestamp,
+            before_numeric_id,
+            limit,
+        )?)
+    }
+
+    pub fn delete_conversation(&self, conversation_id: &str) -> Result<()> {
+        self.inner.storage.delete_conversation(conversation_id)?;
+        self.emit(UiEvent::ConversationDeleted {
+            conversation_id: conversation_id.to_string(),
+        });
+        Ok(())
+    }
+
     pub fn list_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>> {
         Ok(self.inner.storage.list_group_members(group_id)?)
     }
@@ -293,6 +325,20 @@ impl VelaCore {
 
     pub fn prune_blobs_lru(&self, max_total_bytes: u64) -> Result<usize> {
         Ok(self.inner.storage.prune_blobs_lru(max_total_bytes)?)
+    }
+
+    pub fn total_blob_bytes(&self) -> Result<u64> {
+        Ok(self.inner.storage.total_blob_bytes()?)
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings> {
+        Ok(self.inner.storage.load_settings()?)
+    }
+
+    pub fn save_settings(&self, settings: AppSettings) -> Result<()> {
+        self.inner.storage.save_settings(&settings)?;
+        self.emit(UiEvent::SettingsUpdated(settings));
+        Ok(())
     }
 
     pub fn export_identity_backup(&self) -> Result<String> {
@@ -448,13 +494,14 @@ impl VelaCore {
                     self.emit(UiEvent::ConversationUpdated(conv));
                 }
             }
-            AppCommand::UpdateProfile { nickname } => {
-                let updated = self.inner.storage.update_nickname(&nickname)?;
-                {
-                    let mut guard = self.inner.profile.write().expect("profile lock poisoned");
-                    *guard = updated.clone();
-                }
-                self.emit(UiEvent::ProfileUpdated(updated));
+            AppCommand::UpdateProfile {
+                nickname,
+                bio,
+                presence,
+                avatar_blob,
+            } => {
+                self.update_profile(nickname, bio, presence, avatar_blob)
+                    .await?;
             }
             AppCommand::ImportBlobFile {
                 conversation_id,
@@ -519,6 +566,20 @@ impl VelaCore {
             } => {
                 self.delete_message_local(&conversation_id, &message_id)?;
             }
+            AppCommand::ClearConversationMessages { conversation_id } => {
+                self.inner
+                    .storage
+                    .clear_conversation_messages(&conversation_id)?;
+                self.emit(UiEvent::ConversationCleared {
+                    conversation_id: conversation_id.clone(),
+                });
+                if let Some(conv) = self.inner.storage.get_conversation(&conversation_id)? {
+                    self.emit(UiEvent::ConversationUpdated(conv));
+                }
+            }
+            AppCommand::DeleteConversation { conversation_id } => {
+                self.delete_conversation(&conversation_id)?;
+            }
             AppCommand::ToggleReaction {
                 conversation_id,
                 message_id,
@@ -547,8 +608,72 @@ impl VelaCore {
                     });
                 }
             }
+            AppCommand::SaveSettings(settings) => {
+                self.save_settings(settings)?;
+            }
+            AppCommand::PruneBlobsLru { max_mb } => {
+                let _ = self.prune_blobs_lru(max_mb.saturating_mul(1024 * 1024))?;
+            }
         }
         Ok(())
+    }
+
+    pub async fn update_profile(
+        &self,
+        nickname: String,
+        bio: String,
+        presence: UserPresence,
+        avatar_blob: Option<String>,
+    ) -> Result<UserProfile> {
+        let clear_avatar = avatar_blob.as_deref() == Some("");
+        let updated = self.inner.storage.update_profile(
+            &nickname,
+            &bio,
+            presence,
+            avatar_blob.as_deref(),
+        )?;
+        {
+            let mut guard = self.inner.profile.write().expect("profile lock poisoned");
+            *guard = updated.clone();
+        }
+        self.emit(UiEvent::ProfileUpdated(updated.clone()));
+
+        let member_av = if clear_avatar {
+            Some("")
+        } else {
+            updated.avatar_blob.as_deref()
+        };
+        if let Ok(affected_groups) = self.inner.storage.update_member_profile_everywhere(
+            &updated.id,
+            &updated.nickname,
+            member_av,
+        ) {
+            let self_addr = self.inner.transport.export_self_addr().ok().flatten();
+            for gid in affected_groups {
+                if let Ok(members) = self.inner.storage.list_group_members(&gid) {
+                    if let Some(my_member) = members.iter().find(|m| m.user_id == updated.id).cloned()
+                    {
+                        let _ = self
+                            .inner
+                            .transport
+                            .publish(
+                                &gid,
+                                WireEnvelope::MemberAnnounce {
+                                    group_id: gid.clone(),
+                                    member: my_member,
+                                    peer_addr: self_addr.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    self.emit(UiEvent::GroupMembersUpdated {
+                        group_id: gid,
+                        members,
+                    });
+                }
+            }
+        }
+        Ok(updated)
     }
 
     pub fn delete_message_local(&self, conversation_id: &str, message_id: &str) -> Result<()> {
@@ -709,12 +834,16 @@ impl VelaCore {
         match action {
             GovernanceAction::UpdateGroupInfo {
                 title,
+                description,
                 announcement,
+                avatar_blob,
             } => {
                 if let Some(updated) = self.inner.storage.update_group_info(
                     group_id,
                     title.as_deref(),
+                    description.as_deref(),
                     announcement.as_deref(),
+                    avatar_blob.as_deref(),
                 )? {
                     self.emit(UiEvent::ConversationUpdated(updated));
                 }
@@ -840,7 +969,9 @@ impl VelaCore {
             numeric_id,
             kind: ConversationKind::Group,
             title,
+            description: String::new(),
             announcement: String::new(),
+            avatar_blob: None,
             group_mode: GroupMode::Local,
             pinned: false,
             muted: false,
@@ -859,6 +990,7 @@ impl VelaCore {
             numeric_id: me.numeric_id,
             nickname: me.nickname.clone(),
             card: me.nickname,
+            avatar_blob: me.avatar_blob,
             kind: SenderKind::Human,
             role: MemberRole::Owner,
             online: true,
@@ -963,7 +1095,9 @@ impl VelaCore {
                     numeric_id,
                     kind: ConversationKind::Group,
                     title: ticket.title.clone(),
+                    description: String::new(),
                     announcement: String::new(),
+                    avatar_blob: None,
                     group_mode: GroupMode::P2p,
                     pinned: false,
                     muted: false,
@@ -985,6 +1119,7 @@ impl VelaCore {
             numeric_id: me.numeric_id,
             nickname: me.nickname.clone(),
             card: me.nickname,
+            avatar_blob: me.avatar_blob,
             kind: SenderKind::Human,
             role: MemberRole::Member,
             online: true,
@@ -1110,7 +1245,9 @@ impl VelaCore {
             numeric_id: bot.numeric_id,
             kind: ConversationKind::Private,
             title: bot.name.clone(),
+            description: bot.bio.clone(),
             announcement: String::new(),
+            avatar_blob: bot.avatar_blob.clone(),
             group_mode: GroupMode::Local,
             pinned: false,
             muted: false,
@@ -1138,6 +1275,7 @@ impl VelaCore {
             numeric_id: bot.numeric_id,
             nickname: bot.name.clone(),
             card: bot.name,
+            avatar_blob: bot.avatar_blob,
             kind: SenderKind::Bot,
             role: MemberRole::Member,
             online,
@@ -1185,6 +1323,9 @@ impl VelaCore {
         } else {
             let _ = self.inner.storage.resolve_numeric_id("user", &bot.id);
         }
+        if bot.avatar_blob.as_deref() == Some("") {
+            bot.avatar_blob = None;
+        }
         self.inner.storage.upsert_bot(&bot)?;
         {
             let mut states = self.inner.bot_states.write().expect("bot_states lock poisoned");
@@ -1192,6 +1333,48 @@ impl VelaCore {
                 .entry(bot.id.clone())
                 .or_insert(BotConnectionState::Disconnected);
         }
+        // Sync updated bot display name/avatar to group member lists and DM conversation.
+        let sync_avatar = bot.avatar_blob.as_deref().or(Some(""));
+        if let Ok(affected_groups) = self.inner.storage.update_member_profile_everywhere(
+            &bot.id,
+            &bot.name,
+            sync_avatar,
+        ) {
+            let self_addr = self.inner.transport.export_self_addr().ok().flatten();
+            for gid in affected_groups {
+                if let Ok(members) = self.inner.storage.list_group_members(&gid) {
+                    if let Some(bm) = members.iter().find(|m| m.user_id == bot.id).cloned() {
+                        let _ = self
+                            .inner
+                            .transport
+                            .publish(
+                                &gid,
+                                WireEnvelope::MemberAnnounce {
+                                    group_id: gid.clone(),
+                                    member: bm,
+                                    peer_addr: self_addr.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    self.emit(UiEvent::GroupMembersUpdated {
+                        group_id: gid,
+                        members,
+                    });
+                }
+            }
+        }
+        let dm_id = format!("dm:{}", bot.id);
+        if let Ok(Some(updated_dm)) = self.inner.storage.update_group_info(
+            &dm_id,
+            Some(&bot.name),
+            Some(&bot.bio),
+            None,
+            sync_avatar,
+        ) {
+            self.emit(UiEvent::ConversationUpdated(updated_dm));
+        }
+
         self.emit(UiEvent::BotConfigUpdated(bot.clone()));
 
         if let Some(gw) = self.gateway() {
@@ -1439,22 +1622,14 @@ impl VelaCore {
             }
         };
 
+        // Pure OneBot v11 delivery: forward every message in the group/DM to every enabled
+        // Bot member (skipping only self-echo). Trigger filtering & multi-bot policies belong
+        // exclusively to the external Bot platform (e.g., AstrBot / NoneBot / Koishi).
         for bot in target_bots {
-            if !bot.enabled || bot.trigger_mode == BotTriggerMode::Disabled {
+            if !bot.enabled {
                 continue;
             }
             if msg.origin_bot_id.as_deref() == Some(bot.id.as_str()) {
-                continue;
-            }
-            if msg.sender_kind == SenderKind::Bot {
-                if !bot.respond_to_other_bots || msg.hop_count >= bot.max_bot_hops {
-                    continue;
-                }
-            }
-            if conv.kind == ConversationKind::Group
-                && bot.trigger_mode == BotTriggerMode::MentionOnly
-                && !message_mentions_bot(&msg.segments, &bot)
-            {
                 continue;
             }
 
@@ -1612,6 +1787,182 @@ impl VelaCore {
                 } else {
                     Box::pin(self.dispatch_onebot_action(bot_id, "send_private_msg", params)).await
                 }
+            }
+            "send_msg_stream" => {
+                if !bot.stream_enabled {
+                    return Err(anyhow!("streaming output disabled for bot {}", bot.id));
+                }
+                let conv = if let Some(group_num) = params.get("group_id").and_then(value_as_i64) {
+                    self.inner
+                        .storage
+                        .get_conversation_by_numeric_id(group_num)?
+                        .ok_or_else(|| anyhow!("group {group_num} not found"))?
+                } else {
+                    self.open_private_bot_chat(&bot.id).await?
+                };
+                let stream_id = params
+                    .get("stream_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| Uuid::now_v7().to_string());
+                let delta = params
+                    .get("delta")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let full_override = params.get("content").and_then(|v| v.as_str());
+                let done = params
+                    .get("done")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let stream_key = format!("{}:{stream_id}", bot.id);
+                let existing = {
+                    let mut streams = self.inner.active_streams.lock().await;
+                    if let Some(st) = streams.get_mut(&stream_key) {
+                        if let Some(full) = full_override {
+                            st.accumulated_text = full.to_string();
+                        } else {
+                            st.accumulated_text.push_str(delta);
+                        }
+                        let info = (
+                            st.message_id.clone(),
+                            st.numeric_id,
+                            st.conversation_id.clone(),
+                            st.accumulated_text.clone(),
+                        );
+                        if done {
+                            streams.remove(&stream_key);
+                        }
+                        Some(info)
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((msg_id, numeric_id, conv_id, full_text)) = existing {
+                    let new_status = if done {
+                        MessageStatus::Sent
+                    } else {
+                        MessageStatus::Streaming
+                    };
+                    let segs = vec![MessageSegment::text(full_text)];
+                    if let Some(updated_msg) = self
+                        .inner
+                        .storage
+                        .update_message_content(&msg_id, &segs, new_status)?
+                    {
+                        self.emit(UiEvent::MessageUpdated(updated_msg.clone()));
+                        if let Some(updated_conv) = self.inner.storage.get_conversation(&conv_id)? {
+                            self.emit(UiEvent::ConversationUpdated(updated_conv.clone()));
+                            if done {
+                                let _ = self
+                                    .inner
+                                    .transport
+                                    .publish(&conv_id, WireEnvelope::Message(updated_msg.clone()))
+                                    .await;
+                                self.route_message_to_bots(&updated_conv, &updated_msg).await;
+                            }
+                        }
+                    }
+                    Ok(json!({ "message_id": numeric_id, "stream_id": stream_id }))
+                } else {
+                    let initial_text = full_override.unwrap_or(delta).to_string();
+                    let status = if done {
+                        MessageStatus::Sent
+                    } else {
+                        MessageStatus::Streaming
+                    };
+                    let now = Utc::now().timestamp_millis();
+                    let msg_id = Uuid::now_v7().to_string();
+                    let sign_payload = format!("{msg_id}:{}:{}:{now}", conv.id, bot.id);
+                    let signature = self.inner.keypair.sign(sign_payload.as_bytes()).ok();
+
+                    let mut msg = ChatMessage {
+                        id: msg_id.clone(),
+                        numeric_id: 0,
+                        conversation_id: conv.id.clone(),
+                        sender_id: bot.id.clone(),
+                        sender_numeric_id: bot.numeric_id,
+                        sender_name: bot.name.clone(),
+                        sender_kind: SenderKind::Bot,
+                        segments: vec![MessageSegment::text(initial_text.clone())],
+                        status,
+                        hop_count: 1,
+                        origin_bot_id: Some(bot.id.clone()),
+                        timestamp: now,
+                        signature,
+                    };
+                    let (_, numeric_id) = self.inner.storage.insert_message(&msg, true, false)?;
+                    msg.numeric_id = numeric_id;
+
+                    if !done {
+                        let mut streams = self.inner.active_streams.lock().await;
+                        streams.insert(
+                            stream_key,
+                            ActiveStream {
+                                message_id: msg_id,
+                                numeric_id,
+                                conversation_id: conv.id.clone(),
+                                accumulated_text: initial_text,
+                            },
+                        );
+                    }
+
+                    self.emit(UiEvent::MessageAppended(msg.clone()));
+                    if let Some(updated_conv) = self.inner.storage.get_conversation(&conv.id)? {
+                        self.emit(UiEvent::ConversationUpdated(updated_conv.clone()));
+                        if done {
+                            let _ = self
+                                .inner
+                                .transport
+                                .publish(&conv.id, WireEnvelope::Message(msg.clone()))
+                                .await;
+                            self.route_message_to_bots(&updated_conv, &msg).await;
+                        }
+                    }
+                    Ok(json!({ "message_id": numeric_id, "stream_id": stream_id }))
+                }
+            }
+            "edit_msg" | "update_msg" => {
+                let msg_num = params
+                    .get("message_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing message_id"))? as i32;
+                let msg_val = params
+                    .get("message")
+                    .ok_or_else(|| anyhow!("missing message"))?;
+                let done = params
+                    .get("done")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let existing = self
+                    .inner
+                    .storage
+                    .get_message_by_numeric_id(msg_num)?
+                    .ok_or_else(|| anyhow!("message {msg_num} not found"))?;
+                let segments = parse_onebot_message(
+                    msg_val,
+                    &self.inner.storage,
+                    Some(&self.inner.media_base_url),
+                );
+                let status = if done {
+                    MessageStatus::Sent
+                } else {
+                    MessageStatus::Streaming
+                };
+                if let Some(updated) = self
+                    .inner
+                    .storage
+                    .update_message_content(&existing.id, &segments, status)?
+                {
+                    self.emit(UiEvent::MessageUpdated(updated.clone()));
+                    if let Some(updated_conv) =
+                        self.inner.storage.get_conversation(&existing.conversation_id)?
+                    {
+                        self.emit(UiEvent::ConversationUpdated(updated_conv));
+                    }
+                }
+                Ok(json!({ "message_id": msg_num }))
             }
             "delete_msg" => {
                 let msg_num = params
@@ -1933,7 +2284,9 @@ impl VelaCore {
                     &bot.id,
                     GovernanceAction::UpdateGroupInfo {
                         title: Some(group_name),
+                        description: None,
                         announcement: None,
+                        avatar_blob: None,
                     },
                     true,
                 )
@@ -2129,11 +2482,37 @@ impl VelaCore {
                         member,
                         peer_addr,
                     } => {
-                        if let Some(addr) = peer_addr {
+                        if let Some(ref addr) = peer_addr {
                             let _ = core
                                 .inner
                                 .storage
-                                .add_group_bootstrap_peer(&group_id, &addr);
+                                .add_group_bootstrap_peer(&group_id, addr);
+                        }
+                        // Fetch announced member's custom avatar blob if we don't have it yet.
+                        if let Some(ref av_hash) = member.avatar_blob {
+                            if !core.inner.storage.has_blob(av_hash) {
+                                let mut addrs: Vec<String> = peer_addr.into_iter().collect();
+                                if let Ok(Some(meta)) =
+                                    core.inner.storage.get_group_p2p_meta(&group_id)
+                                {
+                                    for p in meta.bootstrap_peers {
+                                        if !addrs.contains(&p) {
+                                            addrs.push(p);
+                                        }
+                                    }
+                                }
+                                for addr in &addrs {
+                                    if let Ok(Some((bytes, fname, mime))) =
+                                        core.inner.transport.fetch_blob(addr, av_hash).await
+                                    {
+                                        let _ = core
+                                            .inner
+                                            .storage
+                                            .put_blob_bytes(&bytes, fname, mime);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         let is_new = core
                             .inner
@@ -2175,6 +2554,28 @@ impl VelaCore {
                     } => {
                         // Verify operator matches the cryptographically authenticated P2P packet sender.
                         if operator_id == packet.peer_id {
+                            if let GovernanceAction::UpdateGroupInfo {
+                                avatar_blob: Some(ref av_hash),
+                                ..
+                            } = action
+                            {
+                                if !av_hash.is_empty() && !core.inner.storage.has_blob(av_hash) {
+                                    if let Ok(Some(meta)) =
+                                        core.inner.storage.get_group_p2p_meta(&group_id)
+                                    {
+                                        for addr in &meta.bootstrap_peers {
+                                            if let Ok(Some((bytes, fname, mime))) =
+                                                core.inner.transport.fetch_blob(addr, av_hash).await
+                                            {
+                                                let _ = core.inner.storage.put_blob_bytes(
+                                                    &bytes, fname, mime,
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let _ = core
                                 .apply_governance_inner(&group_id, &operator_id, action, false)
                                 .await;
@@ -2290,18 +2691,6 @@ impl OneBotCallbacks for CoreOneBotBridge {
         let core = self.core.clone();
         Box::pin(async move { core.handle_bot_api(&bot_id, req).await })
     }
-}
-
-fn message_mentions_bot(segments: &[MessageSegment], bot: &BotConfig) -> bool {
-    segments.iter().any(|seg| match seg {
-        MessageSegment::At {
-            target_id,
-            target_numeric_id,
-            is_all,
-            ..
-        } => *is_all || target_id == &bot.id || *target_numeric_id == Some(bot.numeric_id),
-        _ => false,
-    })
 }
 
 fn value_as_i64(v: &Value) -> Option<i64> {

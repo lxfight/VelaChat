@@ -1,0 +1,2319 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import {
+  BellOff,
+  Download,
+  ExternalLink,
+  Folder,
+  Image as ImageIcon,
+  Link2,
+  MoreHorizontal,
+  Pin,
+  Plus,
+  Search,
+  Smile,
+  Users,
+} from 'lucide-react';
+import {
+  type BlobUploadDto,
+  type BotConfig,
+  type BotConnectionState,
+  type ChatMessage,
+  type Conversation,
+  type GroupMember,
+  type MessageReaction,
+  type MessageSegment,
+  type UserProfile,
+  formatTimeHM,
+  plainPreview,
+} from '../types';
+import {
+  dispatchCommand,
+  exportConversationJson,
+  exportConversationMarkdown,
+  importBlobBase64,
+  importBlobFile,
+  openBlobFile,
+  pickMediaFiles,
+  pickSaveFilePath,
+  saveBlobToFile,
+  searchMessages,
+} from '../api';
+import { Avatar } from './Avatar';
+import { MarkdownView } from '../markdown';
+import type { ConfirmDialogState } from './ConfirmModal';
+
+const EMOJIS = [
+  '😀', '😂', '🥰', '🤔', '😎', '🤯', '👍', '🔥', '🎉', '❤️', '👀', '🚀', '💡', '✅', '⚡', '🤖',
+  '📌', '🙏', '😅', '✨', '💻',
+];
+
+const QUICK_REACTIONS = ['👍', '❤️', '😂', '🔥', '🎉', '👀'];
+
+const SLASH_CMDS = [
+  { cmd: '/help', desc: '查看群内 Bot 可用指令' },
+  { cmd: '/reset', desc: '重置当前会话上下文' },
+  { cmd: '/status', desc: '查询 Bot 运行状态' },
+  { cmd: '/model', desc: '切换推理模型' },
+];
+
+const DRAFTS_STORAGE_KEY = 'vela_chat_drafts_v1';
+
+export interface LightboxImageItem {
+  title: string;
+  url: string;
+  blobHash?: string | null;
+}
+
+interface ChatViewProps {
+  profile: UserProfile;
+  conversations: Conversation[];
+  selectedConvId: string | null;
+  onSelectConv: (id: string) => void;
+  onJumpToMessageInConv: (convId: string, msgId: string) => void;
+  onLoadOlderMessages: (convId: string) => Promise<number>;
+  messagesByConv: Record<string, ChatMessage[]>;
+  membersByGroup: Record<string, GroupMember[]>;
+  reactionsByMsg: Record<string, MessageReaction[]>;
+  bots: [BotConfig, BotConnectionState][];
+  mediaBaseUrl: string;
+  avatarForSender: (convId: string, senderId: string, kind: ChatMessage['sender_kind']) => string | null;
+  avatarForConversation: (conv: Conversation) => string | null;
+  highlightMsgId: string | null;
+  onClearHighlight: () => void;
+  searchInputRef: React.RefObject<HTMLInputElement | null>;
+  onOpenModal: (kind: 'create-group' | 'join-ticket' | 'add-bot' | 'p2p-ticket' | 'edit-group' | 'invite-bot') => void;
+  onOpenHistory: () => void;
+  onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
+  onConfirm: (cfg: ConfirmDialogState) => void;
+  onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
+}
+
+type ContextMenuState =
+  | { kind: 'conv'; convId: string; x: number; y: number }
+  | { kind: 'msg'; convId: string; msg: ChatMessage; x: number; y: number };
+
+type SidebarFilter = 'all' | 'unread' | 'group' | 'private';
+
+type MentionCandidate =
+  | { kind: 'all'; id: '__all__'; display: string }
+  | { kind: 'member'; id: string; display: string; member: GroupMember };
+
+function loadSavedDrafts(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDrafts(drafts: Record<string, string>) {
+  try {
+    localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function ChatView({
+  profile,
+  conversations,
+  selectedConvId,
+  onSelectConv,
+  onJumpToMessageInConv,
+  onLoadOlderMessages,
+  messagesByConv,
+  membersByGroup,
+  reactionsByMsg,
+  mediaBaseUrl,
+  avatarForSender,
+  avatarForConversation,
+  highlightMsgId,
+  onClearHighlight,
+  searchInputRef,
+  onOpenModal,
+  onOpenHistory,
+  onOpenLightbox,
+  onConfirm,
+  onToast,
+}: ChatViewProps) {
+  const [sidebarQuery, setSidebarQuery] = useState('');
+  const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>('all');
+  const [ftsHits, setFtsHits] = useState<ChatMessage[]>([]);
+  const [showPlusMenu, setShowPlusMenu] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [showEmoji, setShowEmoji] = useState(false);
+  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
+  const [memberPopover, setMemberPopover] = useState<GroupMember | null>(null);
+  const [editingCardVal, setEditingCardVal] = useState('');
+  const [showCardEdit, setShowCardEdit] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
+  const [pendingAtts, setPendingAtts] = useState<BlobUploadDto[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => loadSavedDrafts());
+  const [composerText, setComposerText] = useState('');
+  const [cursorPos, setCursorPos] = useState(0);
+  const [composerHeight, setComposerHeight] = useState(162);
+  const [showScrollPill, setShowScrollPill] = useState(false);
+  const [unreadBelowCount, setUnreadBelowCount] = useState(0);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [noMoreOlderByConv, setNoMoreOlderByConv] = useState<Record<string, boolean>>({});
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [draggingOver, setDraggingOver] = useState(false);
+
+  const streamRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const nearBottomRef = useRef(true);
+  const prevConvIdRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef<number>(0);
+
+  const currentConv = useMemo(
+    () => conversations.find((c) => c.id === selectedConvId) || conversations[0] || null,
+    [conversations, selectedConvId]
+  );
+  const isGroup = currentConv?.kind === 'group';
+  const currentMessages = currentConv ? messagesByConv[currentConv.id] || [] : [];
+  const currentMembers = currentConv ? membersByGroup[currentConv.id] || [] : [];
+  const myGroupRole = useMemo(
+    () => currentMembers.find((m) => m.user_id === profile.id)?.role || 'member',
+    [currentMembers, profile.id]
+  );
+
+  // Persist drafts to localStorage
+  useEffect(() => {
+    saveDrafts(drafts);
+  }, [drafts]);
+
+  // Native Tauri v2 file drag-and-drop from OS Explorer
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          setDraggingOver(true);
+        } else if (event.payload.type === 'leave') {
+          setDraggingOver(false);
+        } else if (event.payload.type === 'drop') {
+          setDraggingOver(false);
+          const paths = event.payload.paths || [];
+          for (const p of paths) {
+            void importBlobFile(p)
+              .then((uploaded) => {
+                setPendingAtts((prev) => [...prev, uploaded]);
+              })
+              .catch((err) => onToast(`拖入文件失败: ${String(err)}`, 'error'));
+          }
+          if (paths.length > 0) {
+            onToast(`已添加 ${paths.length} 个拖入文件到待发送区`, 'success');
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [onToast]);
+
+  // Switch conversation: save & restore draft
+  useEffect(() => {
+    const prevId = prevConvIdRef.current;
+    if (prevId && prevId !== selectedConvId) {
+      setDrafts((d) => {
+        const next = { ...d };
+        if (composerText.trim()) next[prevId] = composerText;
+        else delete next[prevId];
+        return next;
+      });
+    }
+    if (selectedConvId && prevId !== selectedConvId) {
+      const restored = drafts[selectedConvId] || '';
+      setComposerText(restored);
+      setCursorPos(restored.length);
+      setReplyTarget(null);
+      setMemberPopover(null);
+      setShowCardEdit(false);
+      setCtxMenu(null);
+      setReactionPickerMsgId(null);
+      setUnreadBelowCount(0);
+      setMemberSearch('');
+      nearBottomRef.current = true;
+      prevMsgCountRef.current = (messagesByConv[selectedConvId] || []).length;
+      setTimeout(() => scrollToBottom(), 0);
+    }
+    prevConvIdRef.current = selectedConvId;
+  }, [selectedConvId]);
+
+  // Global click dismisses popovers
+  useEffect(() => {
+    const closeAll = () => {
+      setShowPlusMenu(false);
+      setShowEmoji(false);
+      setMemberPopover(null);
+      setShowCardEdit(false);
+      setCtxMenu(null);
+      setReactionPickerMsgId(null);
+    };
+    window.addEventListener('click', closeAll);
+    return () => window.removeEventListener('click', closeAll);
+  }, []);
+
+  // Sidebar FTS5 search
+  useEffect(() => {
+    const q = sidebarQuery.trim();
+    if (!q) {
+      setFtsHits([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void searchMessages(q, null, 20).then(setFtsHits).catch(() => setFtsHits([]));
+    }, 140);
+    return () => clearTimeout(timer);
+  }, [sidebarQuery]);
+
+  // Auto scroll when new message or streaming update arrives (if near bottom), else increment unread counter
+  useEffect(() => {
+    const prevCount = prevMsgCountRef.current;
+    const curCount = currentMessages.length;
+    prevMsgCountRef.current = curCount;
+
+    if (nearBottomRef.current && streamRef.current) {
+      streamRef.current.scrollTop = streamRef.current.scrollHeight;
+      setUnreadBelowCount(0);
+    } else if (curCount > prevCount && !loadingOlder) {
+      setUnreadBelowCount((n) => n + (curCount - prevCount));
+    }
+  }, [currentMessages, loadingOlder]);
+
+  // Jump-to-message flash from History Explorer, Reply Quote, or FTS5 Search
+  useEffect(() => {
+    if (!highlightMsgId) return;
+    const el = document.getElementById(`chat-msg-${highlightMsgId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const timer = setTimeout(onClearHighlight, 1600);
+      return () => clearTimeout(timer);
+    }
+  }, [highlightMsgId, currentMessages.length, onClearHighlight]);
+
+  const scrollToBottom = () => {
+    if (streamRef.current) {
+      streamRef.current.scrollTop = streamRef.current.scrollHeight;
+      nearBottomRef.current = true;
+      setShowScrollPill(false);
+      setUnreadBelowCount(0);
+    }
+  };
+
+  const handleStreamScroll = () => {
+    const s = streamRef.current;
+    if (!s) return;
+    const dist = s.scrollHeight - s.scrollTop - s.clientHeight;
+    nearBottomRef.current = dist < 70;
+    setShowScrollPill(dist >= 70);
+    if (dist < 70) setUnreadBelowCount(0);
+  };
+
+  const handleLoadOlder = async () => {
+    if (!currentConv || loadingOlder) return;
+    const s = streamRef.current;
+    const prevScrollHeight = s?.scrollHeight || 0;
+    setLoadingOlder(true);
+    try {
+      const added = await onLoadOlderMessages(currentConv.id);
+      if (added === 0) {
+        setNoMoreOlderByConv((prev) => ({ ...prev, [currentConv.id]: true }));
+        onToast('已加载全部历史消息');
+      } else if (s) {
+        requestAnimationFrame(() => {
+          const newScrollHeight = s.scrollHeight;
+          s.scrollTop = Math.max(0, newScrollHeight - prevScrollHeight);
+        });
+      }
+    } catch (err) {
+      onToast(`加载更早消息失败: ${String(err)}`, 'error');
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  // All images in current conversation for Lightbox gallery prev/next navigation
+  const conversationImages = useMemo<LightboxImageItem[]>(() => {
+    const list: LightboxImageItem[] = [];
+    for (const m of currentMessages) {
+      if (m.status === 'recalled') continue;
+      for (const s of m.segments) {
+        if (s.type === 'image') {
+          const url = s.blob_hash ? `${mediaBaseUrl}/media/${s.blob_hash}` : s.url || '';
+          if (url) {
+            list.push({
+              title: s.filename || `图片_${m.numeric_id}`,
+              url,
+              blobHash: s.blob_hash,
+            });
+          }
+        }
+      }
+    }
+    return list;
+  }, [currentMessages, mediaBaseUrl]);
+
+  // Symbol Triggers: @mention at ARBITRARY cursor position & /command at start
+  const textBeforeCursor = composerText.slice(0, cursorPos);
+  const atMatch = isGroup ? textBeforeCursor.match(/(?:^|[\s\n])@([^\s@]*)$/) : null;
+  const atKeyword = atMatch ? atMatch[1] : null;
+
+  const mentionMatches = useMemo<MentionCandidate[]>(() => {
+    if (atKeyword === null) return [];
+    const kw = atKeyword.toLowerCase();
+    const out: MentionCandidate[] = [];
+    if (!kw || '全体成员'.includes(kw) || 'all'.startsWith(kw)) {
+      out.push({ kind: 'all', id: '__all__', display: '全体成员' });
+    }
+    const members = currentMembers
+      .filter((m) => m.user_id !== profile.id)
+      .filter((m) => !kw || m.nickname.toLowerCase().includes(kw) || m.card.toLowerCase().includes(kw))
+      .sort((a, b) => Number(b.kind === 'bot') - Number(a.kind === 'bot'));
+    for (const m of members) {
+      out.push({ kind: 'member', id: m.user_id, display: m.card || m.nickname, member: m });
+    }
+    return out;
+  }, [atKeyword, currentMembers, profile.id]);
+
+  const slashMatches = useMemo(() => {
+    if (atKeyword !== null || !composerText.startsWith('/') || composerText.includes(' ') || composerText.includes('\n')) {
+      return [];
+    }
+    const kw = composerText.toLowerCase();
+    return SLASH_CMDS.filter((c) => c.cmd.startsWith(kw));
+  }, [composerText, atKeyword]);
+
+  const insertAtCursor = (snippet: string, replaceBeforeChars = 0) => {
+    const start = Math.max(0, cursorPos - replaceBeforeChars);
+    const nextText = composerText.slice(0, start) + snippet + composerText.slice(cursorPos);
+    const nextPos = start + snippet.length;
+    setComposerText(nextText);
+    setCursorPos(nextPos);
+    requestAnimationFrame(() => {
+      if (composerRef.current) {
+        composerRef.current.focus();
+        composerRef.current.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
+
+  const completeMention = (display: string) => {
+    const replaceLen = atKeyword !== null ? atKeyword.length + 1 : 0; // '@'+keyword
+    insertAtCursor(`@${display} `, replaceLen);
+    setMentionIdx(0);
+  };
+
+  const completeSlash = (cmd: string) => {
+    const next = `${cmd} `;
+    setComposerText(next);
+    setCursorPos(next.length);
+    setSlashIdx(0);
+    requestAnimationFrame(() => {
+      composerRef.current?.focus();
+      composerRef.current?.setSelectionRange(next.length, next.length);
+    });
+  };
+
+  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // CRITICAL P0 FIX: Ignore Enter/Tab/Arrows while Chinese/CJK IME composition is active!
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
+
+    if (mentionMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionIdx((i) => (i + 1) % mentionMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionIdx((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const item = mentionMatches[mentionIdx % mentionMatches.length];
+        if (item) completeMention(item.display);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        insertAtCursor(' ');
+        return;
+      }
+    }
+
+    if (slashMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashIdx((i) => (i + 1) % slashMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const c = slashMatches[slashIdx % slashMatches.length];
+        if (c) completeSlash(c.cmd);
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void handleSend();
+    }
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith('image/')) {
+        e.preventDefault();
+        const file = item.getAsFile();
+        if (!file) continue;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const dataUrl = String(reader.result || '');
+          const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+          try {
+            const uploaded = await importBlobBase64(b64, `screenshot_${Date.now()}.png`, item.type);
+            setPendingAtts((prev) => [...prev, uploaded]);
+            onToast('已粘贴剪贴板截图到待发送区', 'success');
+          } catch (err) {
+            onToast(`贴图失败: ${String(err)}`, 'error');
+          }
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+    }
+  };
+
+  const handlePickFiles = async (imagesOnly: boolean) => {
+    try {
+      const paths = await pickMediaFiles(imagesOnly);
+      for (const p of paths) {
+        try {
+          const uploaded = await importBlobFile(p);
+          setPendingAtts((prev) => [...prev, uploaded]);
+        } catch (err) {
+          onToast(`导入文件失败: ${String(err)}`, 'error');
+        }
+      }
+    } catch (err) {
+      onToast(`打开文件选择器失败: ${String(err)}`, 'error');
+    }
+  };
+
+  // Parse ALL @全体成员 and @MemberName tokens ANYWHERE in the message (start, middle, or end)
+  const parseTextAndMentions = (raw: string): MessageSegment[] => {
+    if (!isGroup) {
+      return [{ type: 'text', text: raw }];
+    }
+    // Build match table sorted by token length descending so longer names match before shorter prefixes
+    const tokens: { token: string; seg: MessageSegment }[] = [
+      {
+        token: '@全体成员',
+        seg: { type: 'at', target_id: 'all', target_numeric_id: null, display: '全体成员', is_all: true },
+      },
+    ];
+    for (const m of currentMembers) {
+      const disp = m.card || m.nickname;
+      tokens.push({
+        token: `@${disp}`,
+        seg: {
+          type: 'at',
+          target_id: m.user_id,
+          target_numeric_id: m.numeric_id,
+          display: disp,
+          is_all: false,
+        },
+      });
+      if (m.nickname && m.nickname !== disp) {
+        tokens.push({
+          token: `@${m.nickname}`,
+          seg: {
+            type: 'at',
+            target_id: m.user_id,
+            target_numeric_id: m.numeric_id,
+            display: disp,
+            is_all: false,
+          },
+        });
+      }
+    }
+    tokens.sort((a, b) => b.token.length - a.token.length);
+
+    const out: MessageSegment[] = [];
+    let buf = '';
+    let i = 0;
+    while (i < raw.length) {
+      if (raw[i] === '@') {
+        const rest = raw.slice(i);
+        const found = tokens.find((t) => rest.startsWith(t.token));
+        if (found) {
+          if (buf) {
+            out.push({ type: 'text', text: buf });
+            buf = '';
+          }
+          out.push(found.seg);
+          i += found.token.length;
+          if (raw[i] === ' ') i += 1; // consume single trailing separator space
+          continue;
+        }
+      }
+      buf += raw[i];
+      i += 1;
+    }
+    if (buf) {
+      out.push({ type: 'text', text: buf });
+    }
+    return out;
+  };
+
+  const handleSend = async () => {
+    if (!currentConv) return;
+    const raw = composerText.trim();
+    if (!raw && pendingAtts.length === 0) return;
+
+    const segments: MessageSegment[] = [];
+    if (replyTarget) {
+      segments.push({ type: 'reply', message_id: replyTarget.id, numeric_id: replyTarget.numeric_id });
+    }
+    if (raw) {
+      segments.push(...parseTextAndMentions(raw));
+    }
+
+    for (const att of pendingAtts) {
+      if (att.is_image) {
+        segments.push({
+          type: 'image',
+          blob_hash: att.blob_hash,
+          url: `${mediaBaseUrl}/media/${att.blob_hash}`,
+          filename: att.filename,
+          mime: att.mime,
+        });
+      } else {
+        segments.push({
+          type: 'file',
+          blob_hash: att.blob_hash,
+          filename: att.filename,
+          size: att.size,
+        });
+      }
+    }
+
+    const prevText = composerText;
+    const prevAtts = pendingAtts;
+    const prevReply = replyTarget;
+
+    setComposerText('');
+    setCursorPos(0);
+    setPendingAtts([]);
+    setReplyTarget(null);
+    setDrafts((d) => {
+      const next = { ...d };
+      delete next[currentConv.id];
+      return next;
+    });
+    nearBottomRef.current = true;
+
+    try {
+      await dispatchCommand({
+        SendMessage: { conversation_id: currentConv.id, segments },
+      });
+    } catch (err) {
+      // Restore draft if sending failed
+      setComposerText(prevText);
+      setPendingAtts(prevAtts);
+      setReplyTarget(prevReply);
+      onToast(`发送失败: ${String(err)}`, 'error');
+    }
+  };
+
+  const handleComposerResizeStart = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = composerHeight;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(132, Math.min(320, startH + (startY - ev.clientY)));
+      setComposerHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const filteredConversations = useMemo(() => {
+    const q = sidebarQuery.trim().toLowerCase();
+    return conversations.filter((c) => {
+      if (q && !c.title.toLowerCase().includes(q)) return false;
+      if (sidebarFilter === 'unread' && c.unread_count === 0) return false;
+      if (sidebarFilter === 'group' && c.kind !== 'group') return false;
+      if (sidebarFilter === 'private' && c.kind !== 'private') return false;
+      return true;
+    });
+  }, [conversations, sidebarQuery, sidebarFilter]);
+
+  const filteredMembers = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
+    if (!q) return currentMembers;
+    return currentMembers.filter(
+      (m) => m.nickname.toLowerCase().includes(q) || m.card.toLowerCase().includes(q) || String(m.numeric_id).includes(q)
+    );
+  }, [currentMembers, memberSearch]);
+
+  const openMemberCard = (mem: GroupMember) => {
+    setMemberPopover(mem);
+    setEditingCardVal(mem.card || mem.nickname);
+    setShowCardEdit(false);
+  };
+
+  const handleOpenBlob = async (blobHash: string | null, filename: string) => {
+    if (!blobHash) {
+      onToast('该文件尚未缓存到本地', 'error');
+      return;
+    }
+    try {
+      await openBlobFile(blobHash, filename);
+    } catch (err) {
+      onToast(`打开文件失败: ${String(err)}`, 'error');
+    }
+  };
+
+  const handleSaveBlob = async (blobHash: string | null, filename: string) => {
+    if (!blobHash) {
+      onToast('该文件尚未缓存到本地', 'error');
+      return;
+    }
+    try {
+      const dest = await pickSaveFilePath(filename);
+      if (!dest) return;
+      await saveBlobToFile(blobHash, dest);
+      onToast(`已保存到 ${dest}`, 'success');
+    } catch (err) {
+      onToast(`保存文件失败: ${String(err)}`, 'error');
+    }
+  };
+
+  return (
+    <div className="flex-1 min-w-0 h-full flex overflow-hidden relative">
+      {draggingOver && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center p-8 pointer-events-none"
+          style={{ background: 'rgba(0, 153, 255, 0.14)', backdropFilter: 'blur(2px)' }}
+        >
+          <div
+            className="w-full h-full rounded-2xl border-2 border-dashed flex items-center justify-center text-base font-semibold"
+            style={{ borderColor: 'var(--v-accent)', color: 'var(--v-accent)', background: 'rgba(0,153,255,0.08)' }}
+          >
+            松开即可添加图片或文件到待发送区
+          </div>
+        </div>
+      )}
+
+      {/* Column 2: 260px Conversation Sidebar */}
+      <section
+        className="w-[260px] shrink-0 h-full flex flex-col overflow-hidden relative"
+        style={{ background: 'var(--v-sidebar)', borderRight: '1px solid var(--v-border)' }}
+      >
+        {/* Top Search + Plus */}
+        <div
+          className="h-14 shrink-0 px-3 flex items-center gap-2 relative"
+          style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
+        >
+          <div
+            className="flex-1 min-w-0 h-8 rounded-lg px-2.5 flex items-center gap-1.5"
+            style={{ background: 'var(--v-input-bg)' }}
+          >
+            <Search size={14} style={{ color: 'var(--v-text-muted)' }} className="shrink-0" />
+            <input
+              ref={searchInputRef}
+              value={sidebarQuery}
+              onChange={(e) => setSidebarQuery(e.target.value)}
+              placeholder="搜索 (Ctrl+K)"
+              className="w-full bg-transparent outline-none text-xs select-text"
+              style={{ color: 'var(--v-text)' }}
+            />
+            {sidebarQuery && (
+              <button
+                type="button"
+                onClick={() => setSidebarQuery('')}
+                className="text-[11px] cursor-pointer"
+                style={{ color: 'var(--v-text-muted)' }}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowPlusMenu((v) => !v);
+            }}
+            title="创建群聊 / 口令加群 / 新建 OneBot 端点"
+            className="w-8 h-8 shrink-0 rounded-lg flex items-center justify-center cursor-pointer transition hover:opacity-80"
+            style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+          >
+            <Plus size={16} />
+          </button>
+
+          {showPlusMenu && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute right-3 top-12 w-48 rounded-xl py-1.5 shadow-xl z-30"
+              style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPlusMenu(false);
+                  onOpenModal('create-group');
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs flex items-center gap-2.5 cursor-pointer hover:bg-black/5"
+              >
+                <Users size={14} /> 创建群聊
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPlusMenu(false);
+                  onOpenModal('join-ticket');
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs flex items-center gap-2.5 cursor-pointer hover:bg-black/5"
+              >
+                <Link2 size={14} /> 口令加入 P2P 群
+              </button>
+              <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPlusMenu(false);
+                  onOpenModal('add-bot');
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs flex items-center gap-2.5 cursor-pointer hover:bg-black/5"
+                style={{ color: 'var(--v-accent-text)' }}
+              >
+                <Plus size={14} /> 新建 OneBot v11 端点
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Quick Filter Pills */}
+        <div
+          className="px-2.5 py-1.5 shrink-0 flex items-center gap-1 text-[11px]"
+          style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
+        >
+          {([
+            ['all', '全部'],
+            ['unread', '未读'],
+            ['group', '群聊'],
+            ['private', '私聊'],
+          ] as const).map(([k, lbl]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setSidebarFilter(k)}
+              className="px-2 py-0.5 rounded-md cursor-pointer transition"
+              style={{
+                background: sidebarFilter === k ? 'var(--v-accent-soft)' : 'transparent',
+                color: sidebarFilter === k ? 'var(--v-accent-text)' : 'var(--v-text-muted)',
+                fontWeight: sidebarFilter === k ? 500 : 400,
+              }}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+
+        {/* Conversation List */}
+        <div className="flex-1 min-h-0 overflow-y-auto vela-scroll p-2 space-y-0.5">
+          {sidebarQuery.trim() && ftsHits.length > 0 && (
+            <div className="mb-2 pb-2" style={{ borderBottom: '1px solid var(--v-border-subtle)' }}>
+              <div className="px-2 py-1 text-[10.5px] font-medium" style={{ color: 'var(--v-text-muted)' }}>
+                聊天记录匹配 ({ftsHits.length})
+              </div>
+              {ftsHits.slice(0, 8).map((hit) => {
+                const hitConv = conversations.find((x) => x.id === hit.conversation_id);
+                return (
+                  <div
+                    key={hit.id}
+                    onClick={() => onJumpToMessageInConv(hit.conversation_id, hit.id)}
+                    className="px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-black/5"
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[11px]">
+                      <span className="font-medium truncate" style={{ color: 'var(--v-accent-text)' }}>
+                        {hit.sender_name}
+                      </span>
+                      <span className="text-[9.5px] shrink-0" style={{ color: 'var(--v-text-muted)' }}>
+                        {hitConv?.title || ''}
+                      </span>
+                    </div>
+                    <div className="text-[11px] truncate" style={{ color: 'var(--v-text-sec)' }}>
+                      {plainPreview(hit.segments).replace(/\s+/g, ' ')}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredConversations.length === 0 ? (
+            <div className="py-10 text-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
+              暂无匹配会话
+            </div>
+          ) : (
+            filteredConversations.map((c) => {
+              const active = c.id === currentConv?.id;
+              const draft = drafts[c.id];
+              const oneLinePreview = (c.last_message_preview || '暂无消息').replace(/\s+/g, ' ');
+              return (
+                <div
+                  key={c.id}
+                  onClick={() => onSelectConv(c.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCtxMenu({ kind: 'conv', convId: c.id, x: e.clientX, y: e.clientY });
+                  }}
+                  className="h-[62px] shrink-0 w-full px-2.5 rounded-xl flex items-center gap-2.5 cursor-pointer transition hover:bg-black/[0.03]"
+                  style={{
+                    background: active
+                      ? 'var(--v-surface-active)'
+                      : c.pinned
+                      ? 'var(--v-surface-hover)'
+                      : undefined,
+                  }}
+                >
+                  <Avatar
+                    blobHash={avatarForConversation(c)}
+                    mediaBaseUrl={mediaBaseUrl}
+                    seed={c.id}
+                    name={c.title}
+                    size={40}
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1 min-w-0">
+                        {c.pinned && (
+                          <Pin size={10} style={{ color: 'var(--v-accent)' }} className="shrink-0" />
+                        )}
+                        <span className="text-[13px] font-medium truncate">{c.title}</span>
+                        {c.group_mode === 'p2p' && (
+                          <span
+                            className="px-1 rounded text-[9px] shrink-0"
+                            style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                          >
+                            P2P
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] shrink-0" style={{ color: 'var(--v-text-muted)' }}>
+                        {formatTimeHM(c.last_message_at)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 mt-0.5">
+                      <span className="text-[11.5px] truncate" style={{ color: 'var(--v-text-muted)' }}>
+                        {draft ? (
+                          <>
+                            <span className="text-red-500 mr-1">[草稿]</span>
+                            {draft.replace(/\s+/g, ' ')}
+                          </>
+                        ) : c.has_mention && !active ? (
+                          <>
+                            <span className="text-red-500 font-medium mr-1">[有人@我]</span>
+                            {oneLinePreview}
+                          </>
+                        ) : (
+                          oneLinePreview
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {c.muted && (
+                          <BellOff size={11} style={{ color: 'var(--v-text-muted)' }} />
+                        )}
+                        {c.unread_count > 0 && !c.muted && (
+                          <span className="px-1.5 min-w-[18px] h-[18px] rounded-full bg-red-500 text-white text-[10px] flex items-center justify-center">
+                            {c.unread_count > 99 ? '99+' : c.unread_count}
+                          </span>
+                        )}
+                        {c.unread_count > 0 && c.muted && (
+                          <span className="w-2 h-2 rounded-full bg-zinc-400" />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* Column 3: Main Chat Area */}
+      <main className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden" style={{ background: 'var(--v-canvas)' }}>
+        {!currentConv ? (
+          <div className="flex-1 flex items-center justify-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
+            选择或创建一个会话开始聊天
+          </div>
+        ) : (
+          <>
+            {/* Top Header */}
+            <header
+              className="h-14 shrink-0 px-5 flex items-center justify-between gap-2"
+              style={{ background: 'var(--v-canvas)', borderBottom: '1px solid var(--v-border)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <h1 className="text-[15px] font-semibold truncate">{currentConv.title}</h1>
+                {isGroup && (
+                  <>
+                    <span className="text-xs shrink-0" style={{ color: 'var(--v-text-muted)' }}>
+                      ({currentMembers.length})
+                    </span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                      style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                    >
+                      {currentConv.group_mode === 'p2p' ? 'P2P 联机' : '本地群'}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  title="聊天记录管理器"
+                  className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                  style={{ color: 'var(--v-text-sec)' }}
+                >
+                  <Search size={16} />
+                </button>
+                {isGroup && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onOpenModal('p2p-ticket')}
+                      title="P2P 邀请口令"
+                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                      style={{ color: 'var(--v-text-sec)' }}
+                    >
+                      <Link2 size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDrawerOpen((v) => !v)}
+                      title="群信息与成员"
+                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                      style={{ color: 'var(--v-text-sec)' }}
+                    >
+                      <MoreHorizontal size={17} />
+                    </button>
+                  </>
+                )}
+              </div>
+            </header>
+
+            {/* Message Stream (STRICTLY ZERO HORIZONTAL SCROLL!) */}
+            <div
+              ref={streamRef}
+              onScroll={handleStreamScroll}
+              className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden vela-scroll px-5 py-4 space-y-2.5"
+            >
+              {currentMessages.length >= 40 && !noMoreOlderByConv[currentConv.id] && (
+                <div className="flex justify-center pb-1">
+                  <button
+                    type="button"
+                    disabled={loadingOlder}
+                    onClick={() => void handleLoadOlder()}
+                    className="px-3 py-1 rounded-full text-[11px] cursor-pointer hover:opacity-85 disabled:opacity-50"
+                    style={{ background: 'var(--v-surface)', color: 'var(--v-accent-text)', border: '1px solid var(--v-border-subtle)' }}
+                  >
+                    {loadingOlder ? '加载中...' : '加载更早消息'}
+                  </button>
+                </div>
+              )}
+
+              {currentMessages.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
+                  暂无消息。发一条消息，或敲 @ 提及群内成员与 OneBot 端点。
+                </div>
+              ) : (
+                currentMessages.map((m, idx) => {
+                  const prev = idx > 0 ? currentMessages[idx - 1] : null;
+                  const showTimeSep = !prev || m.timestamp - prev.timestamp > 5 * 60 * 1000;
+                  const grouped = Boolean(prev && !showTimeSep && prev.sender_id === m.sender_id);
+                  const isMe = m.sender_id === profile.id;
+                  const isStreaming = m.status === 'streaming';
+                  const isRecalled = m.status === 'recalled';
+                  const isFlash = highlightMsgId === m.id;
+
+                  const rxns = reactionsByMsg[m.id] || [];
+                  const rxnCounts = new Map<string, number>();
+                  for (const r of rxns) rxnCounts.set(r.emoji, (rxnCounts.get(r.emoji) || 0) + 1);
+
+                  const replySeg = m.segments.find((s): s is Extract<MessageSegment, { type: 'reply' }> => s.type === 'reply');
+                  const replyRef = replySeg
+                    ? currentMessages.find((x) => x.id === replySeg.message_id)
+                    : null;
+                  const imageSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'image' }> => s.type === 'image');
+                  const fileSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'file' }> => s.type === 'file');
+                  const forwardSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'forward' }> => s.type === 'forward');
+                  const textSource = m.segments
+                    .map((s) => {
+                      if (s.type === 'text') return s.text;
+                      if (s.type === 'at') return s.is_all ? '**@全体成员** ' : `**@${s.display || s.target_id}** `;
+                      if (s.type === 'face') return `[表情:${s.id}]`;
+                      if (s.type === 'poke') return '[戳一戳]';
+                      return '';
+                    })
+                    .join('');
+
+                  const senderMember = isGroup ? currentMembers.find((gm) => gm.user_id === m.sender_id) : undefined;
+
+                  return (
+                    <React.Fragment key={m.id}>
+                      {showTimeSep && (
+                        <div className="flex justify-center py-1">
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                            {formatTimeHM(m.timestamp)}
+                          </span>
+                        </div>
+                      )}
+
+                      <div
+                        id={`chat-msg-${m.id}`}
+                        className={`msg-row w-full min-w-0 flex items-start gap-2.5 ${isMe ? 'flex-row-reverse' : ''} ${
+                          isFlash ? 'msg-jump-flash' : ''
+                        }`}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setCtxMenu({ kind: 'msg', convId: currentConv.id, msg: m, x: e.clientX, y: e.clientY });
+                        }}
+                      >
+                        {grouped ? (
+                          <div className="w-9 shrink-0" />
+                        ) : (
+                          <Avatar
+                            blobHash={avatarForSender(currentConv.id, m.sender_id, m.sender_kind)}
+                            mediaBaseUrl={mediaBaseUrl}
+                            seed={m.sender_id}
+                            name={m.sender_name}
+                            size={36}
+                            onClick={
+                              senderMember
+                                ? (e) => {
+                                    e.stopPropagation();
+                                    openMemberCard(senderMember);
+                                  }
+                                : undefined
+                            }
+                            title={senderMember ? `查看 ${m.sender_name} 名片与操作` : undefined}
+                          />
+                        )}
+
+                        <div className={`flex-1 min-w-0 max-w-[78%] flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
+                          {!isMe && isGroup && !grouped && (
+                            <div className="flex items-center gap-1.5 mb-1 max-w-full">
+                              <span
+                                onClick={
+                                  senderMember
+                                    ? (e) => {
+                                        e.stopPropagation();
+                                        openMemberCard(senderMember);
+                                      }
+                                    : undefined
+                                }
+                                className={`text-[11.5px] truncate ${senderMember ? 'cursor-pointer hover:underline' : ''}`}
+                                style={{ color: 'var(--v-text-sec)' }}
+                              >
+                                {senderMember?.card || m.sender_name}
+                              </span>
+                              {m.sender_kind === 'bot' && (
+                                <span
+                                  className="px-1.5 rounded text-[9.5px] font-medium shrink-0"
+                                  style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                                >
+                                  BOT
+                                </span>
+                              )}
+                              {isStreaming && (
+                                <span className="text-[10px] shrink-0" style={{ color: 'var(--v-accent-text)' }}>
+                                  流式生成中...
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <div className={`w-full min-w-0 flex items-center gap-1.5 ${isMe ? 'flex-row-reverse' : ''}`}>
+                            <div
+                              className="vela-bubble px-3.5 py-2.5 text-[13.5px] leading-relaxed select-text"
+                              style={{
+                                background: isRecalled
+                                  ? 'var(--v-surface-hover)'
+                                  : isMe
+                                  ? 'var(--v-bubble-self)'
+                                  : 'var(--v-bubble-peer)',
+                                color: isRecalled
+                                  ? 'var(--v-text-muted)'
+                                  : isMe
+                                  ? 'var(--v-bubble-self-text)'
+                                  : 'var(--v-text)',
+                                borderRadius: isMe ? '12px 4px 12px 12px' : '4px 12px 12px 12px',
+                                boxShadow: isMe ? 'none' : 'var(--v-bubble-shadow)',
+                              }}
+                            >
+                              {isRecalled ? (
+                                <span className="text-xs italic">消息已撤回</span>
+                              ) : (
+                                <>
+                                  {replySeg && (
+                                    <div
+                                      onClick={() => {
+                                        if (replyRef) onJumpToMessageInConv(currentConv.id, replyRef.id);
+                                      }}
+                                      className={`mb-1.5 px-2.5 py-1 rounded text-[11.5px] border-l-2 break-words ${
+                                        replyRef ? 'cursor-pointer hover:opacity-80' : ''
+                                      }`}
+                                      style={{
+                                        background: isMe ? 'rgba(255,255,255,0.16)' : 'var(--v-canvas)',
+                                        borderColor: isMe ? '#ffffff' : 'var(--v-accent)',
+                                        color: isMe ? 'rgba(255,255,255,0.92)' : 'var(--v-text-sec)',
+                                      }}
+                                      title={replyRef ? '点击定位到被引用消息' : undefined}
+                                    >
+                                      {replyRef
+                                        ? `${replyRef.sender_name}: ${plainPreview(replyRef.segments).slice(0, 60)}`
+                                        : '引用消息'}
+                                    </div>
+                                  )}
+
+                                  {(textSource || isStreaming) && (
+                                    <MarkdownView
+                                      source={textSource}
+                                      onAccent={isMe}
+                                      streaming={isStreaming}
+                                      onCopyToast={(msg) => onToast(msg, 'success')}
+                                    />
+                                  )}
+
+                                  {imageSegs.map((imgSeg, si) => {
+                                    const url = imgSeg.blob_hash
+                                      ? `${mediaBaseUrl}/media/${imgSeg.blob_hash}`
+                                      : imgSeg.url || '';
+                                    if (!url) return null;
+                                    const title = imgSeg.filename || `图片_${m.numeric_id}`;
+                                    const galleryIdx = Math.max(
+                                      0,
+                                      conversationImages.findIndex((it) => it.url === url)
+                                    );
+                                    return (
+                                      <img
+                                        key={si}
+                                        src={url}
+                                        alt={title}
+                                        onClick={() =>
+                                          onOpenLightbox(
+                                            conversationImages.length > 0
+                                              ? conversationImages
+                                              : [{ title, url, blobHash: imgSeg.blob_hash }],
+                                            galleryIdx
+                                          )
+                                        }
+                                        className="mt-1.5 max-w-full max-h-[260px] rounded-lg cursor-zoom-in block object-contain"
+                                      />
+                                    );
+                                  })}
+
+                                  {fileSegs.map((fSeg, fi) => (
+                                    <div
+                                      key={fi}
+                                      className="mt-1.5 px-3 py-2 rounded-lg flex items-center justify-between gap-2.5 text-xs"
+                                      style={{ background: isMe ? 'rgba(255,255,255,0.16)' : 'var(--v-canvas)' }}
+                                    >
+                                      <div
+                                        onClick={() => void handleOpenBlob(fSeg.blob_hash, fSeg.filename)}
+                                        className="min-w-0 flex-1 cursor-pointer hover:underline truncate"
+                                        title="点击使用系统默认程序打开"
+                                      >
+                                        📄 {fSeg.filename}{' '}
+                                        <span className="opacity-75">({(fSeg.size / 1024).toFixed(1)} KB)</span>
+                                      </div>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleOpenBlob(fSeg.blob_hash, fSeg.filename)}
+                                          title="打开文件"
+                                          className="p-1 rounded hover:bg-black/10 cursor-pointer"
+                                        >
+                                          <ExternalLink size={12} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleSaveBlob(fSeg.blob_hash, fSeg.filename)}
+                                          title="另存为"
+                                          className="p-1 rounded hover:bg-black/10 cursor-pointer"
+                                        >
+                                          <Download size={12} />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+
+                                  {forwardSegs.map((fwSeg, fi) => (
+                                    <div
+                                      key={fi}
+                                      className="mt-1.5 p-2.5 rounded-lg text-xs space-y-1"
+                                      style={{ background: isMe ? 'rgba(255,255,255,0.16)' : 'var(--v-canvas)' }}
+                                    >
+                                      <div className="font-semibold">合并转发 ({fwSeg.nodes.length} 条)</div>
+                                      {fwSeg.nodes.slice(0, 4).map((n, ni) => (
+                                        <div key={ni} className="truncate opacity-85">
+                                          {n.sender_name}: {plainPreview(n.content)}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ))}
+                                </>
+                              )}
+                            </div>
+
+                            {!isRecalled && !isStreaming && (
+                              <div className="relative shrink-0">
+                                <div
+                                  className="msg-hover-pill flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg shadow-xs"
+                                  style={{ background: 'var(--v-surface)', border: '1px solid var(--v-border)' }}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setReactionPickerMsgId((cur) => (cur === m.id ? null : m.id));
+                                    }}
+                                    title="添加表情回应"
+                                    className="px-1 py-0.5 text-[11px] cursor-pointer hover:opacity-80"
+                                  >
+                                    👍
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setReplyTarget(m);
+                                      composerRef.current?.focus();
+                                    }}
+                                    className="px-1 py-0.5 text-[11px] cursor-pointer hover:opacity-80"
+                                    style={{ color: 'var(--v-text-sec)' }}
+                                  >
+                                    回复
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setCtxMenu({ kind: 'msg', convId: currentConv.id, msg: m, x: e.clientX, y: e.clientY });
+                                    }}
+                                    className="px-1 py-0.5 text-[11px] cursor-pointer hover:opacity-80"
+                                    style={{ color: 'var(--v-text-sec)' }}
+                                  >
+                                    ⋯
+                                  </button>
+                                </div>
+
+                                {reactionPickerMsgId === m.id && (
+                                  <div
+                                    onClick={(e) => e.stopPropagation()}
+                                    className={`absolute bottom-7 ${isMe ? 'right-0' : 'left-0'} z-30 flex items-center gap-1 px-2 py-1 rounded-full shadow-xl`}
+                                    style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
+                                  >
+                                    {QUICK_REACTIONS.map((em) => (
+                                      <button
+                                        key={em}
+                                        type="button"
+                                        onClick={() => {
+                                          void dispatchCommand({
+                                            ToggleReaction: { conversation_id: currentConv.id, message_id: m.id, emoji: em },
+                                          }).catch((err) => onToast(`回应失败: ${String(err)}`, 'error'));
+                                          setReactionPickerMsgId(null);
+                                        }}
+                                        className="w-6 h-6 rounded-full hover:bg-black/10 flex items-center justify-center text-sm cursor-pointer transition hover:scale-110"
+                                      >
+                                        {em}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {rxnCounts.size > 0 && (
+                            <div className={`flex flex-wrap gap-1 mt-1 ${isMe ? 'justify-end' : ''}`}>
+                              {Array.from(rxnCounts.entries()).map(([em, cnt]) => (
+                                <button
+                                  key={em}
+                                  type="button"
+                                  onClick={() =>
+                                    void dispatchCommand({
+                                      ToggleReaction: { conversation_id: currentConv.id, message_id: m.id, emoji: em },
+                                    }).catch((err) => onToast(`回应失败: ${String(err)}`, 'error'))
+                                  }
+                                  className="px-1.5 py-0.5 rounded-full text-[10.5px] cursor-pointer"
+                                  style={{
+                                    background: 'var(--v-surface)',
+                                    border: '1px solid var(--v-border)',
+                                    color: 'var(--v-text-sec)',
+                                  }}
+                                >
+                                  {em} {cnt}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Scroll-to-bottom pill with unread counter */}
+            {showScrollPill && (
+              <button
+                type="button"
+                onClick={scrollToBottom}
+                className="absolute right-5 z-20 px-3 py-1.5 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer"
+                style={{ background: 'var(--v-accent)', bottom: composerHeight + 16 }}
+              >
+                {unreadBelowCount > 0 ? `↓ ${unreadBelowCount} 条新消息` : '↓ 回到最新消息'}
+              </button>
+            )}
+
+            {/* Resizable Top Drag Handle */}
+            <div
+              onMouseDown={handleComposerResizeStart}
+              title="上下拖拽调整输入框高度"
+              className="h-1.5 shrink-0 cursor-ns-resize transition hover:bg-[#0099ff]/30"
+              style={{ borderTop: '1px solid var(--v-border)' }}
+            />
+
+            {/* Classic QQ Multiline Composer (Pure @ & / Symbol Popovers) */}
+            <footer
+              className="relative shrink-0 flex flex-col px-4 pt-1 pb-3"
+              style={{
+                background: 'var(--v-canvas)',
+                height: composerHeight,
+              }}
+            >
+              {/* @Mention Searchable Popover */}
+              {mentionMatches.length > 0 && (
+                <div
+                  className="absolute left-4 w-64 rounded-xl py-1.5 shadow-2xl z-30"
+                  style={{
+                    bottom: composerHeight + 6,
+                    background: 'var(--v-modal-bg)',
+                    border: '1px solid var(--v-border)',
+                  }}
+                >
+                  <div className="px-3 py-1 flex items-center justify-between text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
+                    <span>提及成员或 Bot</span>
+                    <span>↑↓ Enter</span>
+                  </div>
+                  <div className="max-h-52 overflow-y-auto vela-scroll">
+                    {mentionMatches.map((cand, idx) => (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        onClick={() => completeMention(cand.display)}
+                        className="w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 cursor-pointer"
+                        style={{
+                          background: idx === mentionIdx % mentionMatches.length ? 'var(--v-surface-active)' : 'transparent',
+                        }}
+                      >
+                        {cand.kind === 'all' ? (
+                          <>
+                            <span
+                              className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0"
+                              style={{ background: '#f59e0b' }}
+                            >
+                              @
+                            </span>
+                            <span className="font-medium truncate">全体成员</span>
+                            <span className="ml-auto text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
+                              ALL
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Avatar
+                              blobHash={avatarForSender(currentConv.id, cand.member.user_id, cand.member.kind)}
+                              mediaBaseUrl={mediaBaseUrl}
+                              seed={cand.member.user_id}
+                              name={cand.display}
+                              size={20}
+                            />
+                            <span className="truncate">{cand.display}</span>
+                            {cand.member.kind === 'bot' ? (
+                              <span
+                                className="ml-auto px-1 rounded text-[9px] shrink-0"
+                                style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                              >
+                                BOT
+                              </span>
+                            ) : (
+                              <span className="ml-auto text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
+                                成员
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* / Slash Command Popover */}
+              {slashMatches.length > 0 && (
+                <div
+                  className="absolute left-4 w-64 rounded-xl py-1.5 shadow-2xl z-30"
+                  style={{
+                    bottom: composerHeight + 6,
+                    background: 'var(--v-modal-bg)',
+                    border: '1px solid var(--v-border)',
+                  }}
+                >
+                  <div className="px-3 py-1 text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
+                    快捷斜杠指令 (Tab 补全)
+                  </div>
+                  {slashMatches.map((c, idx) => (
+                    <button
+                      key={c.cmd}
+                      type="button"
+                      onClick={() => completeSlash(c.cmd)}
+                      className="w-full px-3 py-1.5 text-left text-xs flex items-center justify-between cursor-pointer"
+                      style={{
+                        background: idx === slashIdx % slashMatches.length ? 'var(--v-surface-active)' : 'transparent',
+                      }}
+                    >
+                      <span className="font-mono font-medium" style={{ color: 'var(--v-accent-text)' }}>
+                        {c.cmd}
+                      </span>
+                      <span className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                        {c.desc}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Emoji Picker */}
+              {showEmoji && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute left-4 w-64 p-2.5 rounded-xl shadow-2xl z-30"
+                  style={{
+                    bottom: composerHeight + 6,
+                    background: 'var(--v-modal-bg)',
+                    border: '1px solid var(--v-border)',
+                  }}
+                >
+                  <div className="text-[11px] mb-1.5 px-1" style={{ color: 'var(--v-text-muted)' }}>
+                    常用表情
+                  </div>
+                  <div className="grid grid-cols-7 gap-1 text-lg">
+                    {EMOJIS.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => {
+                          insertAtCursor(em);
+                          setShowEmoji(false);
+                        }}
+                        className="w-8 h-8 rounded-lg hover:bg-black/5 flex items-center justify-center cursor-pointer"
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Reply Preview */}
+              {replyTarget && (
+                <div
+                  className="mb-1.5 px-2.5 py-1 rounded-md flex items-center justify-between text-xs shrink-0"
+                  style={{
+                    background: 'var(--v-surface)',
+                    border: '1px solid var(--v-border-subtle)',
+                    color: 'var(--v-text-sec)',
+                  }}
+                >
+                  <span className="truncate">
+                    回复 {replyTarget.sender_name}: {plainPreview(replyTarget.segments)}
+                  </span>
+                  <button type="button" onClick={() => setReplyTarget(null)} className="ml-2 cursor-pointer hover:text-red-500">
+                    ✕
+                  </button>
+                </div>
+              )}
+
+              {/* Pending Attachments with Real Image Thumbnails */}
+              {pendingAtts.length > 0 && (
+                <div className="mb-1.5 flex items-center gap-2 flex-wrap shrink-0 max-h-16 overflow-y-auto vela-scroll">
+                  {pendingAtts.map((a, i) => (
+                    <div
+                      key={`${a.blob_hash}-${i}`}
+                      className="pr-2 pl-1.5 py-1 rounded-lg flex items-center gap-2 text-xs"
+                      style={{ background: 'var(--v-surface)', border: '1px solid var(--v-border)' }}
+                    >
+                      {a.is_image ? (
+                        <img
+                          src={`${mediaBaseUrl}/media/${a.blob_hash}`}
+                          alt={a.filename}
+                          className="w-8 h-8 rounded object-cover shrink-0 bg-black/5"
+                        />
+                      ) : (
+                        <span className="pl-1">📄</span>
+                      )}
+                      <span className="max-w-[140px] truncate">{a.filename}</span>
+                      <button
+                        type="button"
+                        onClick={() => setPendingAtts((prev) => prev.filter((_, idx) => idx !== i))}
+                        className="cursor-pointer hover:text-red-500"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Minimal Toolbar */}
+              <div className="h-8 shrink-0 flex items-center justify-between">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowEmoji((v) => !v);
+                    }}
+                    title="表情"
+                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5"
+                    style={{ color: 'var(--v-text-sec)' }}
+                  >
+                    <Smile size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handlePickFiles(true)}
+                    title="发送图片（支持 Ctrl+V 贴图）"
+                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5"
+                    style={{ color: 'var(--v-text-sec)' }}
+                  >
+                    <ImageIcon size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handlePickFiles(false)}
+                    title="发送文件"
+                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5"
+                    style={{ color: 'var(--v-text-sec)' }}
+                  >
+                    <Folder size={16} />
+                  </button>
+                  {isGroup && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        insertAtCursor('@');
+                      }}
+                      title="提及成员或 Bot"
+                      className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5 text-sm font-medium"
+                      style={{ color: 'var(--v-text-sec)' }}
+                    >
+                      @
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                  @ 提及 · / 指令 · Ctrl+V 贴图 · Shift+Enter 换行
+                </span>
+              </div>
+
+              <textarea
+                ref={composerRef}
+                value={composerText}
+                onChange={(e) => {
+                  setComposerText(e.target.value);
+                  setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                  setMentionIdx(0);
+                  setSlashIdx(0);
+                }}
+                onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? composerText.length)}
+                onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? composerText.length)}
+                onKeyDown={handleComposerKeyDown}
+                onPaste={handlePaste}
+                placeholder="输入消息，支持 Markdown、@提及与流式回复（Enter 发送，Shift+Enter 换行）..."
+                className="flex-1 min-h-[42px] w-full resize-none bg-transparent outline-none text-[13.5px] leading-relaxed py-1 vela-scroll select-text"
+                style={{ color: 'var(--v-text)' }}
+              />
+
+              <div className="flex items-center justify-end shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleSend()}
+                  className="px-5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer transition"
+                  style={{
+                    background: 'var(--v-accent)',
+                    opacity: composerText.trim() || pendingAtts.length > 0 ? 1 : 0.45,
+                  }}
+                >
+                  发送
+                </button>
+              </div>
+            </footer>
+          </>
+        )}
+      </main>
+
+      {/* Column 4: 228px Group Drawer */}
+      {currentConv && isGroup && drawerOpen && (
+        <aside
+          className="w-[228px] shrink-0 h-full flex flex-col overflow-hidden"
+          style={{ background: 'var(--v-sidebar)', borderLeft: '1px solid var(--v-border)' }}
+        >
+          {/* Editable Group Summary */}
+          <div className="p-3.5" style={{ borderBottom: '1px solid var(--v-border-subtle)' }}>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Avatar
+                  blobHash={currentConv.avatar_blob}
+                  mediaBaseUrl={mediaBaseUrl}
+                  seed={currentConv.id}
+                  name={currentConv.title}
+                  size={34}
+                  editable
+                  onClick={() => onOpenModal('edit-group')}
+                  title="点击编辑群信息与头像"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">{currentConv.title}</div>
+                  <div className="text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
+                    群号: {currentConv.numeric_id}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenModal('edit-group')}
+                className="text-[11px] shrink-0 cursor-pointer hover:underline"
+                style={{ color: 'var(--v-accent-text)' }}
+              >
+                编辑
+              </button>
+            </div>
+            <p className="text-[11px] leading-relaxed break-words" style={{ color: 'var(--v-text-muted)' }}>
+              {currentConv.description || '暂无群简介'}
+            </p>
+          </div>
+
+          {/* Group Announcement */}
+          <div className="p-3.5" style={{ borderBottom: '1px solid var(--v-border-subtle)' }}>
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs font-semibold">群公告</span>
+              <button
+                type="button"
+                onClick={() => onOpenModal('edit-group')}
+                className="text-[11px] cursor-pointer hover:underline"
+                style={{ color: 'var(--v-accent-text)' }}
+              >
+                修改
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed line-clamp-3 break-words" style={{ color: 'var(--v-text-sec)' }}>
+              {currentConv.announcement || '暂无群公告'}
+            </p>
+          </div>
+
+          {/* Members with Search Box */}
+          <div className="flex-1 min-h-0 flex flex-col p-3.5 overflow-hidden">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-xs font-semibold">群成员 ({currentMembers.length})</span>
+              <button
+                type="button"
+                onClick={() => onOpenModal('invite-bot')}
+                className="text-[11px] cursor-pointer hover:underline"
+                style={{ color: 'var(--v-accent-text)' }}
+              >
+                + Bot
+              </button>
+            </div>
+
+            {currentMembers.length > 3 && (
+              <div
+                className="mb-2 h-7 px-2 rounded-lg flex items-center gap-1.5 shrink-0"
+                style={{ background: 'var(--v-input-bg)' }}
+              >
+                <Search size={12} style={{ color: 'var(--v-text-muted)' }} className="shrink-0" />
+                <input
+                  value={memberSearch}
+                  onChange={(e) => setMemberSearch(e.target.value)}
+                  placeholder="搜索成员..."
+                  className="w-full bg-transparent outline-none text-[11px] select-text"
+                  style={{ color: 'var(--v-text)' }}
+                />
+              </div>
+            )}
+
+            <div className="flex-1 min-h-0 overflow-y-auto vela-scroll space-y-0.5">
+              {filteredMembers.map((mem) => {
+                const display = mem.card || mem.nickname;
+                return (
+                  <div
+                    key={mem.user_id}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openMemberCard(mem);
+                    }}
+                    className="px-2 py-1.5 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+                  >
+                    <Avatar
+                      blobHash={avatarForSender(currentConv.id, mem.user_id, mem.kind)}
+                      mediaBaseUrl={mediaBaseUrl}
+                      seed={mem.user_id}
+                      name={display}
+                      size={28}
+                      dotColor={mem.online ? '#10b981' : '#9ca3af'}
+                    />
+                    <span className="text-xs truncate flex-1 min-w-0">{display}</span>
+                    {mem.role === 'owner' && (
+                      <span className="px-1 rounded text-[9px] shrink-0" style={{ background: '#fef3c7', color: '#b45309' }}>
+                        群主
+                      </span>
+                    )}
+                    {mem.role === 'admin' && (
+                      <span
+                        className="px-1 rounded text-[9px] shrink-0"
+                        style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                      >
+                        管理
+                      </span>
+                    )}
+                    {mem.kind === 'bot' && (
+                      <span
+                        className="px-1 rounded text-[9px] shrink-0"
+                        style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                      >
+                        BOT
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="p-3 space-y-1.5" style={{ borderTop: '1px solid var(--v-border-subtle)' }}>
+            <button
+              type="button"
+              onClick={() => onOpenModal('p2p-ticket')}
+              className="w-full py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+              style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+            >
+              P2P 邀请口令
+            </button>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void dispatchCommand({
+                    SetConversationFlags: { conversation_id: currentConv.id, pinned: !currentConv.pinned, muted: null },
+                  }).catch((err) => onToast(`操作失败: ${String(err)}`, 'error'))
+                }
+                className="flex-1 py-1.5 rounded-lg text-[11px] cursor-pointer"
+                style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+              >
+                {currentConv.pinned ? '取消置顶' : '置顶群聊'}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const md = await exportConversationMarkdown(currentConv.id);
+                    await navigator.clipboard.writeText(md);
+                    onToast('已导出本群 Markdown 记录到剪贴板', 'success');
+                  } catch (err) {
+                    onToast(`导出失败: ${String(err)}`, 'error');
+                  }
+                }}
+                className="flex-1 py-1.5 rounded-lg text-[11px] cursor-pointer"
+                style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+              >
+                导出记录
+              </button>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Member Card Governance Popover (Triggered from Drawer OR Message Stream Avatar!) */}
+      {memberPopover && currentConv && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute z-40 right-[236px] top-[128px] w-72 rounded-2xl p-4 shadow-2xl space-y-3"
+          style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
+        >
+          <div className="flex items-center gap-3">
+            <Avatar
+              blobHash={avatarForSender(currentConv.id, memberPopover.user_id, memberPopover.kind)}
+              mediaBaseUrl={mediaBaseUrl}
+              seed={memberPopover.user_id}
+              name={memberPopover.card || memberPopover.nickname}
+              size={44}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-sm truncate">
+                  {memberPopover.card || memberPopover.nickname}
+                </span>
+                {memberPopover.role === 'owner' && (
+                  <span className="px-1 rounded text-[9px]" style={{ background: '#fef3c7', color: '#b45309' }}>
+                    群主
+                  </span>
+                )}
+                {memberPopover.role === 'admin' && (
+                  <span className="px-1 rounded text-[9px]" style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}>
+                    管理
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] truncate" style={{ color: 'var(--v-text-muted)' }}>
+                昵称: {memberPopover.nickname} · ID: {memberPopover.numeric_id}
+              </div>
+            </div>
+          </div>
+
+          {/* Inline Edit Group Card */}
+          {(memberPopover.user_id === profile.id || myGroupRole === 'owner' || myGroupRole === 'admin') && (
+            <div className="text-xs">
+              {showCardEdit ? (
+                <div className="flex gap-1.5">
+                  <input
+                    value={editingCardVal}
+                    onChange={(e) => setEditingCardVal(e.target.value)}
+                    placeholder="输入群名片..."
+                    className="flex-1 h-7 px-2 rounded-lg outline-none select-text"
+                    style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await dispatchCommand({
+                          ApplyGovernance: {
+                            group_id: currentConv.id,
+                            action: {
+                              kind: 'set_member_card',
+                              target_user_id: memberPopover.user_id,
+                              card: editingCardVal.trim(),
+                            },
+                          },
+                        });
+                        onToast('群名片已更新', 'success');
+                        setMemberPopover(null);
+                      } catch (err) {
+                        onToast(`修改名片失败: ${String(err)}`, 'error');
+                      }
+                    }}
+                    className="px-2.5 rounded-lg text-white cursor-pointer"
+                    style={{ background: 'var(--v-accent)' }}
+                  >
+                    保存
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowCardEdit(true)}
+                  className="text-[11px] cursor-pointer hover:underline"
+                  style={{ color: 'var(--v-accent-text)' }}
+                >
+                  修改群名片
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-1.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                void dispatchCommand({ SendPoke: { conversation_id: currentConv.id, target_id: memberPopover.user_id } })
+                  .catch((err) => onToast(`拍一拍失败: ${String(err)}`, 'error'));
+                setMemberPopover(null);
+              }}
+              className="py-1.5 rounded-lg cursor-pointer hover:opacity-85"
+              style={{ background: 'var(--v-input-bg)' }}
+            >
+              拍一拍
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                insertAtCursor(`@${memberPopover.card || memberPopover.nickname} `);
+                setMemberPopover(null);
+              }}
+              className="py-1.5 rounded-lg cursor-pointer hover:opacity-85"
+              style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+            >
+              @提及
+            </button>
+
+            {memberPopover.role !== 'owner' &&
+              memberPopover.user_id !== profile.id &&
+              (myGroupRole === 'owner' || myGroupRole === 'admin') && (
+                <>
+                  {myGroupRole === 'owner' && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const nextRole = memberPopover.role === 'admin' ? 'member' : 'admin';
+                        try {
+                          await dispatchCommand({
+                            ApplyGovernance: {
+                              group_id: currentConv.id,
+                              action: {
+                                kind: 'set_member_role',
+                                target_user_id: memberPopover.user_id,
+                                role: nextRole,
+                              },
+                            },
+                          });
+                          onToast(nextRole === 'admin' ? '已设为管理员' : '已取消管理员', 'success');
+                          setMemberPopover(null);
+                        } catch (err) {
+                          onToast(`权限设置失败: ${String(err)}`, 'error');
+                        }
+                      }}
+                      className="col-span-2 py-1.5 rounded-lg cursor-pointer hover:opacity-85"
+                      style={{ background: 'var(--v-input-bg)', color: 'var(--v-accent-text)' }}
+                    >
+                      {memberPopover.role === 'admin' ? '取消管理员' : '设为管理员'}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await dispatchCommand({
+                          ApplyGovernance: {
+                            group_id: currentConv.id,
+                            action: { kind: 'ban_member', target_user_id: memberPopover.user_id, duration_secs: 600 },
+                          },
+                        });
+                        setMemberPopover(null);
+                        onToast('已禁言该成员 10 分钟', 'success');
+                      } catch (err) {
+                        onToast(`禁言失败: ${String(err)}`, 'error');
+                      }
+                    }}
+                    className="py-1.5 rounded-lg cursor-pointer hover:opacity-85"
+                    style={{ background: 'var(--v-input-bg)', color: '#d97706' }}
+                  >
+                    禁言 10 分
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await dispatchCommand({
+                          ApplyGovernance: {
+                            group_id: currentConv.id,
+                            action: { kind: 'ban_member', target_user_id: memberPopover.user_id, duration_secs: 0 },
+                          },
+                        });
+                        setMemberPopover(null);
+                        onToast('已解除禁言', 'success');
+                      } catch (err) {
+                        onToast(`解禁失败: ${String(err)}`, 'error');
+                      }
+                    }}
+                    className="py-1.5 rounded-lg cursor-pointer hover:opacity-85"
+                    style={{ background: 'var(--v-input-bg)', color: '#10b981' }}
+                  >
+                    解除禁言
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = memberPopover;
+                      setMemberPopover(null);
+                      onConfirm({
+                        title: target.kind === 'bot' ? '移出本群 Bot' : '踢出群成员',
+                        description: `确定将「${target.card || target.nickname}」${
+                          target.kind === 'bot' ? '移出当前群聊' : '踢出当前群聊'
+                        }吗？`,
+                        confirmText: target.kind === 'bot' ? '确认移出' : '确认踢出',
+                        danger: true,
+                        onConfirm: async () => {
+                          try {
+                            await dispatchCommand(
+                              target.kind === 'bot'
+                                ? { RemoveBotFromGroup: { group_id: currentConv.id, bot_id: target.user_id } }
+                                : {
+                                    ApplyGovernance: {
+                                      group_id: currentConv.id,
+                                      action: { kind: 'kick_member', target_user_id: target.user_id },
+                                    },
+                                  }
+                            );
+                            onToast(`已将「${target.card || target.nickname}」移出群聊`, 'success');
+                          } catch (err) {
+                            onToast(`操作失败: ${String(err)}`, 'error');
+                          }
+                        },
+                      });
+                    }}
+                    className="col-span-2 py-1.5 rounded-lg cursor-pointer hover:opacity-85"
+                    style={{ background: 'rgba(239,68,68,0.12)', color: '#ef4444' }}
+                  >
+                    {memberPopover.kind === 'bot' ? '移出本群' : '踢出群聊'}
+                  </button>
+                </>
+              )}
+          </div>
+        </div>
+      )}
+
+      {/* Right-Click Context Menu (Conversations & Messages) */}
+      {ctxMenu && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-44 rounded-xl py-1.5 shadow-2xl text-xs"
+          style={{
+            left: Math.min(ctxMenu.x, window.innerWidth - 190),
+            top: Math.min(ctxMenu.y, window.innerHeight - 250),
+            background: 'var(--v-modal-bg)',
+            border: '1px solid var(--v-border)',
+          }}
+        >
+          {ctxMenu.kind === 'conv' ? (
+            (() => {
+              const c = conversations.find((x) => x.id === ctxMenu.convId);
+              if (!c) return null;
+              return (
+                <>
+                  {c.unread_count > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void dispatchCommand({ MarkConversationRead: { conversation_id: c.id } });
+                        setCtxMenu(null);
+                      }}
+                      className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                    >
+                      标为已读
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void dispatchCommand({ SetConversationFlags: { conversation_id: c.id, pinned: !c.pinned, muted: null } });
+                      setCtxMenu(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                  >
+                    {c.pinned ? '取消置顶' : '置顶会话'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void dispatchCommand({ SetConversationFlags: { conversation_id: c.id, pinned: null, muted: !c.muted } });
+                      setCtxMenu(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                  >
+                    {c.muted ? '取消免打扰' : '消息免打扰'}
+                  </button>
+                  <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setCtxMenu(null);
+                      try {
+                        const md = await exportConversationMarkdown(c.id);
+                        await navigator.clipboard.writeText(md);
+                        onToast('已导出 Markdown 到剪贴板', 'success');
+                      } catch (err) {
+                        onToast(`导出失败: ${String(err)}`, 'error');
+                      }
+                    }}
+                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                  >
+                    导出 Markdown
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setCtxMenu(null);
+                      try {
+                        const json = await exportConversationJson(c.id);
+                        await navigator.clipboard.writeText(json);
+                        onToast('已导出 JSON 到剪贴板', 'success');
+                      } catch (err) {
+                        onToast(`导出失败: ${String(err)}`, 'error');
+                      }
+                    }}
+                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                  >
+                    导出 JSON
+                  </button>
+                  <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCtxMenu(null);
+                      onConfirm({
+                        title: '清空本地聊天记录',
+                        description: `确定清空「${c.title}」的所有本地消息记录吗？此操作不可撤销。`,
+                        confirmText: '确认清空',
+                        danger: true,
+                        onConfirm: async () => {
+                          try {
+                            await dispatchCommand({ ClearConversationMessages: { conversation_id: c.id } });
+                            onToast('本地聊天记录已清空', 'success');
+                          } catch (err) {
+                            onToast(`清空失败: ${String(err)}`, 'error');
+                          }
+                        },
+                      });
+                    }}
+                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
+                  >
+                    清空本地记录
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCtxMenu(null);
+                      onConfirm({
+                        title: '删除会话',
+                        description: `确定删除会话「${c.title}」及其本地消息记录吗？此操作不可撤销。`,
+                        confirmText: '确认删除',
+                        danger: true,
+                        onConfirm: async () => {
+                          try {
+                            await dispatchCommand({ DeleteConversation: { conversation_id: c.id } });
+                            onToast(`已删除会话「${c.title}」`, 'success');
+                          } catch (err) {
+                            onToast(`删除会话失败: ${String(err)}`, 'error');
+                          }
+                        },
+                      });
+                    }}
+                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
+                  >
+                    删除会话
+                  </button>
+                </>
+              );
+            })()
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setReplyTarget(ctxMenu.msg);
+                  setCtxMenu(null);
+                  composerRef.current?.focus();
+                }}
+                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+              >
+                引用回复
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(plainPreview(ctxMenu.msg.segments));
+                  onToast('已复制消息原文', 'success');
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+              >
+                复制原文
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void dispatchCommand({
+                    ToggleReaction: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id, emoji: '👍' },
+                  });
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+              >
+                点赞 👍
+              </button>
+              <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
+              {ctxMenu.msg.sender_id === profile.id && ctxMenu.msg.status !== 'recalled' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void dispatchCommand({
+                      RecallMessage: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id },
+                    }).catch((err) => onToast(`撤回失败: ${String(err)}`, 'error'));
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                >
+                  撤回消息
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  void dispatchCommand({
+                    DeleteMessageLocal: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id },
+                  }).catch((err) => onToast(`删除失败: ${String(err)}`, 'error'));
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
+              >
+                本地删除
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

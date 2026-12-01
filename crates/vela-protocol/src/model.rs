@@ -41,11 +41,34 @@ impl MemberRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserPresence {
+    #[default]
+    Online,
+    Busy,
+    Away,
+}
+
+impl UserPresence {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Online => "在线",
+            Self::Busy => "忙碌",
+            Self::Away => "离开",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     pub id: String,
     pub numeric_id: i64,
     pub nickname: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub presence: UserPresence,
     pub avatar_blob: Option<String>,
     pub kind: SenderKind,
     pub online: bool,
@@ -57,7 +80,11 @@ pub struct Conversation {
     pub numeric_id: i64,
     pub kind: ConversationKind,
     pub title: String,
+    #[serde(default)]
+    pub description: String,
     pub announcement: String,
+    #[serde(default)]
+    pub avatar_blob: Option<String>,
     pub group_mode: GroupMode,
     pub pinned: bool,
     pub muted: bool,
@@ -75,6 +102,8 @@ pub struct GroupMember {
     pub numeric_id: i64,
     pub nickname: String,
     pub card: String,
+    #[serde(default)]
+    pub avatar_blob: Option<String>,
     pub kind: SenderKind,
     pub role: MemberRole,
     pub online: bool,
@@ -108,6 +137,27 @@ pub struct IdentityBackup {
     pub version: u32,
     pub keypair: crate::identity::LocalKeypair,
     pub nickname: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub theme_mode: String,
+    pub notifications_enabled: bool,
+    pub close_to_tray: bool,
+    pub custom_relay_url: String,
+    pub max_blob_cache_mb: u64,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_mode: "system".to_string(),
+            notifications_enabled: true,
+            close_to_tray: true,
+            custom_relay_url: String::new(),
+            max_blob_cache_mb: 1024,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -207,6 +257,7 @@ impl MessageSegment {
 #[serde(rename_all = "snake_case")]
 pub enum MessageStatus {
     Sending,
+    Streaming,
     Sent,
     Failed,
     Recalled,

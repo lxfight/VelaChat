@@ -1,11 +1,34 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+fn default_stream_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BotTriggerMode {
-    MentionOnly,
-    AllMessages,
-    Disabled,
+pub enum BotProtocolMode {
+    #[default]
+    ReverseWs,
+    ForwardWs,
+    HttpApi,
+}
+
+impl BotProtocolMode {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::ReverseWs => "反向 WebSocket 客户端",
+            Self::ForwardWs => "正向 WebSocket 服务端",
+            Self::HttpApi => "HTTP API + Post 上报",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::ReverseWs => "反向 WS",
+            Self::ForwardWs => "正向 WS",
+            Self::HttpApi => "HTTP API",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,22 +40,31 @@ pub enum BotConnectionState {
     Error(String),
 }
 
+/// Protocol-neutral OneBot v11 endpoint configuration.
+/// VelaChat faithfully forwards all group/private events per OneBot v11;
+/// reply triggers and multi-bot filtering belong strictly to the external Bot framework.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotConfig {
     pub id: String,
     pub numeric_id: i64,
     pub name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub avatar_blob: Option<String>,
+    #[serde(default)]
+    pub protocol_mode: BotProtocolMode,
+    /// Endpoint URL (`ws://127.0.0.1:6199/ws`) or local bind address (`127.0.0.1:5701`).
     pub ws_url: String,
     pub access_token: Option<String>,
     pub enabled: bool,
-    pub trigger_mode: BotTriggerMode,
-    pub respond_to_other_bots: bool,
-    pub max_bot_hops: u8,
+    #[serde(default = "default_stream_enabled")]
+    pub stream_enabled: bool,
     pub heartbeat_interval_ms: u64,
 }
 
 impl BotConfig {
-    pub fn new_astrbot_default(
+    pub fn new_onebot_default(
         id: impl Into<String>,
         numeric_id: i64,
         name: impl Into<String>,
@@ -43,14 +75,26 @@ impl BotConfig {
             id: id.into(),
             numeric_id,
             name: name.into(),
+            bio: String::new(),
+            avatar_blob: None,
+            protocol_mode: BotProtocolMode::ReverseWs,
             ws_url: ws_url.into(),
             access_token,
             enabled: true,
-            trigger_mode: BotTriggerMode::AllMessages,
-            respond_to_other_bots: false,
-            max_bot_hops: 2,
+            stream_enabled: true,
             heartbeat_interval_ms: 15_000,
         }
+    }
+
+    /// Backwards-compatible alias for `new_onebot_default`.
+    pub fn new_astrbot_default(
+        id: impl Into<String>,
+        numeric_id: i64,
+        name: impl Into<String>,
+        ws_url: impl Into<String>,
+        access_token: Option<String>,
+    ) -> Self {
+        Self::new_onebot_default(id, numeric_id, name, ws_url, access_token)
     }
 }
 

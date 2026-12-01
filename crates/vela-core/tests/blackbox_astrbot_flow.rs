@@ -81,16 +81,29 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
         .await
         .map_err(|e| e.to_string())?;
 
-        let login_resp = next_json(&mut rx).await?;
+        let mut buffered_group_evt: Option<Value> = None;
+        let login_resp = loop {
+            let frame = next_json(&mut rx).await?;
+            if frame.get("echo").and_then(|v| v.as_str()) == Some("probe-login") {
+                break frame;
+            }
+            if frame["post_type"] == "message" && frame["message_type"] == "group" {
+                buffered_group_evt = Some(frame);
+            }
+        };
         if login_resp["retcode"] != 0 || login_resp["echo"] != "probe-login" {
             return Err(format!("unexpected get_login_info response: {login_resp}"));
         }
 
         // Wait for the user's group message event.
-        let group_evt = loop {
-            let frame = next_json(&mut rx).await?;
-            if frame["post_type"] == "message" && frame["message_type"] == "group" {
-                break frame;
+        let group_evt = if let Some(evt) = buffered_group_evt {
+            evt
+        } else {
+            loop {
+                let frame = next_json(&mut rx).await?;
+                if frame["post_type"] == "message" && frame["message_type"] == "group" {
+                    break frame;
+                }
             }
         };
 

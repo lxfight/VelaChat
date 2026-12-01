@@ -141,7 +141,9 @@ async fn blackbox_phase3_http_ws_governance_search_and_ops() {
             &group.id,
             GovernanceAction::UpdateGroupInfo {
                 title: None,
+                description: None,
                 announcement: Some("欢迎来到 VelaChat Phase 3".into()),
+                avatar_blob: None,
             },
         )
         .await
