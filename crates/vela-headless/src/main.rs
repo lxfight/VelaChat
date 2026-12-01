@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 use vela_core::{CoreConfig, IrohConfig, IrohRelayConfig, TransportMode, VelaCore};
-use vela_protocol::BotConfig;
+use vela_protocol::{BotConfig, OneBotServerConfig};
 
 #[derive(Debug, Deserialize)]
 struct HeadlessConfig {
@@ -18,6 +18,10 @@ struct HeadlessConfig {
     join_tickets: Vec<String>,
     #[serde(default)]
     bots: Vec<HeadlessBotEntry>,
+    #[serde(default)]
+    onebot_server: Option<OneBotServerConfig>,
+    #[serde(default)]
+    max_blob_cache_mb: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,7 +47,9 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg_path = std::env::args().nth(1);
-    let (core_cfg, bots, join_tickets) = if let Some(path) = cfg_path {
+    let (core_cfg, bots, join_tickets, onebot_server, max_blob_cache_mb) = if let Some(path) =
+        cfg_path
+    {
         let raw = std::fs::read_to_string(&path)?;
         let parsed: HeadlessConfig = toml::from_str(&raw)?;
         let relay_mode = match parsed.relay_url {
@@ -62,6 +68,8 @@ async fn main() -> Result<()> {
             },
             parsed.bots,
             parsed.join_tickets,
+            parsed.onebot_server,
+            parsed.max_blob_cache_mb,
         )
     } else {
         (
@@ -73,6 +81,8 @@ async fn main() -> Result<()> {
             },
             Vec::new(),
             Vec::new(),
+            None,
+            None,
         )
     };
 
@@ -84,6 +94,13 @@ async fn main() -> Result<()> {
         media_proxy = core.media_base_url(),
         "VelaChat headless daemon started"
     );
+
+    if let Some(mb) = max_blob_cache_mb {
+        let evicted = core.prune_blobs_lru(mb * 1024 * 1024)?;
+        if evicted > 0 {
+            tracing::info!(evicted, "pruned cached blobs to satisfy LRU limit");
+        }
+    }
 
     let mut bot_ids = Vec::new();
     for entry in bots {
@@ -97,6 +114,13 @@ async fn main() -> Result<()> {
         );
         let saved = core.upsert_bot(bot).await?;
         bot_ids.push(saved.id);
+    }
+
+    if let Some(srv_cfg) = onebot_server {
+        if srv_cfg.enabled {
+            let bound = core.configure_onebot_server(srv_cfg).await?;
+            tracing::info!(addr = ?bound, "OneBot HTTP/Forward-WS server started");
+        }
     }
 
     for ticket in join_tickets {

@@ -81,6 +81,36 @@ pub struct GroupMember {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForwardNode {
+    pub sender_name: String,
+    pub sender_numeric_id: i64,
+    pub content: Vec<MessageSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageReaction {
+    pub message_id: String,
+    pub user_id: String,
+    pub emoji: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupModerationState {
+    pub group_id: String,
+    pub user_id: String,
+    pub muted_until: i64,
+    pub kicked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityBackup {
+    pub version: u32,
+    pub keypair: crate::identity::LocalKeypair,
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageSegment {
     Text {
@@ -112,6 +142,9 @@ pub enum MessageSegment {
     },
     Poke {
         target_id: Option<String>,
+    },
+    Forward {
+        nodes: Vec<ForwardNode>,
     },
     Raw {
         kind: String,
@@ -156,6 +189,9 @@ impl MessageSegment {
                     out.push(']');
                 }
                 Self::Poke { .. } => out.push_str("[戳一戳]"),
+                Self::Forward { nodes } => {
+                    out.push_str(&format!("[合并转发 {} 条消息]", nodes.len()));
+                }
                 Self::Raw { kind, .. } => {
                     out.push('[');
                     out.push_str(kind);

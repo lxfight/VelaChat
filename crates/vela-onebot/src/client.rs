@@ -169,6 +169,22 @@ impl OneBotGateway {
             let _ = handle.outbound_tx.send(payload);
         }
     }
+
+    pub async fn push_raw_event(&self, bot_id: &str, event: Value) {
+        let payload = event.to_string();
+        let guard = self.sessions.lock().await;
+        if let Some(handle) = guard.get(bot_id) {
+            let _ = handle.outbound_tx.send(payload);
+        }
+    }
+
+    pub async fn broadcast_raw_event(&self, event: &Value) {
+        let payload = event.to_string();
+        let guard = self.sessions.lock().await;
+        for handle in guard.values() {
+            let _ = handle.outbound_tx.send(payload.clone());
+        }
+    }
 }
 
 async fn run_reverse_ws_loop(

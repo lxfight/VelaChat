@@ -1,7 +1,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vela_protocol::MessageSegment;
+use vela_protocol::{ForwardNode, MessageSegment};
 use vela_storage::Storage;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +121,13 @@ pub fn to_onebot_segments(
                 });
                 raw.push_str(&format!("[CQ:poke,qq={}]", escape_cq_param(&qq)));
             }
+            MessageSegment::Forward { nodes } => {
+                array.push(OneBotSegment {
+                    seg_type: "forward".into(),
+                    data: json!({ "count": nodes.len() }),
+                });
+                raw.push_str(&format!("[合并转发 {} 条消息]", nodes.len()));
+            }
             MessageSegment::Raw { kind, data } => {
                 array.push(OneBotSegment {
                     seg_type: kind.clone(),
@@ -157,6 +164,42 @@ pub fn parse_onebot_message(
         .into_iter()
         .map(|seg| convert_inbound_segment(seg, storage, media_base_url))
         .collect()
+}
+
+/// Parses OneBot v11 `send_group_forward_msg` `messages` node array into `ForwardNode`s.
+pub fn parse_forward_nodes(
+    value: &Value,
+    storage: &Storage,
+    media_base_url: Option<&str>,
+) -> Vec<ForwardNode> {
+    let Some(arr) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for item in arr {
+        let data = item.get("data").unwrap_or(item);
+        let sender_name = data
+            .get("name")
+            .or_else(|| data.get("nickname"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("转发用户")
+            .to_string();
+        let sender_numeric_id = data
+            .get("uin")
+            .or_else(|| data.get("user_id"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(0);
+        let content = data
+            .get("content")
+            .map(|c| parse_onebot_message(c, storage, media_base_url))
+            .unwrap_or_default();
+        nodes.push(ForwardNode {
+            sender_name,
+            sender_numeric_id,
+            content,
+        });
+    }
+    nodes
 }
 
 fn convert_inbound_segment(

@@ -1,9 +1,11 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use tokio::sync::mpsc;
 use vela_core::{CoreConfig, VelaCore};
 use vela_protocol::{
-    AppCommand, BotConfig, BotConnectionState, ChatMessage, Conversation, GroupMember, UiEvent,
-    UserProfile,
+    AppCommand, BotConfig, BotConnectionState, ChatMessage, Conversation, GroupMember,
+    MessageReaction, UiEvent, UserProfile,
 };
 
 #[derive(Clone)]
@@ -141,5 +143,37 @@ impl CoreBridge {
 
     pub fn get_group_ticket(&self, group_id: &str) -> Option<String> {
         self.core.get_group_ticket(group_id).ok().flatten()
+    }
+
+    pub fn search_messages(
+        &self,
+        query: &str,
+        conversation_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<ChatMessage> {
+        self.core
+            .search_messages(query, conversation_id, limit)
+            .unwrap_or_default()
+    }
+
+    pub fn list_reactions(
+        &self,
+        conversation_id: &str,
+    ) -> std::collections::HashMap<String, Vec<MessageReaction>> {
+        self.core
+            .list_reactions(conversation_id)
+            .unwrap_or_default()
+    }
+
+    pub fn blob_path(&self, hash: &str) -> Option<PathBuf> {
+        self.core.blob_path(hash).ok().filter(|p| p.is_file())
+    }
+
+    pub fn export_conversation_markdown(&self, conv_id: &str) -> Option<String> {
+        self.core.export_conversation_markdown(conv_id).ok()
+    }
+
+    pub fn export_identity_backup(&self) -> Option<String> {
+        self.core.export_identity_backup().ok()
     }
 }

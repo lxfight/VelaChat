@@ -1,0 +1,16 @@
+[Unit]
+Description=VelaChat Headless P2P & OneBot v11 Host Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vela
+WorkingDirectory=/var/lib/velachat
+ExecStart=/usr/local/bin/vela-headless /etc/velachat/config.toml
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

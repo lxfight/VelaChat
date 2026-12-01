@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -5,9 +6,9 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use vela_protocol::{
-    BotConfig, BotTriggerMode, ChatMessage, Conversation, ConversationKind, GroupMember, GroupMode,
-    LocalKeypair, MemberRole, MessageSegment, MessageStatus, SenderKind, UserProfile,
-    deterministic_numeric_id,
+    BotConfig, BotTriggerMode, ChatMessage, Conversation, ConversationKind, GroupMember,
+    GroupMode, GroupModerationState, IdentityBackup, LocalKeypair, MemberRole, MessageReaction,
+    MessageSegment, MessageStatus, SenderKind, UserProfile, deterministic_numeric_id,
 };
 
 use crate::blobs::{BlobError, BlobMeta, BlobStore};
@@ -185,7 +186,32 @@ impl Storage {
                     FOREIGN KEY (group_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
 
-                INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '1');
+                CREATE TABLE IF NOT EXISTS message_reactions (
+                    message_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    emoji TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    PRIMARY KEY (message_id, user_id, emoji),
+                    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS group_moderation (
+                    group_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    muted_until INTEGER NOT NULL DEFAULT 0,
+                    kicked INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (group_id, user_id),
+                    FOREIGN KEY (group_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    message_id UNINDEXED,
+                    conversation_id UNINDEXED,
+                    sender_name,
+                    plain_text
+                );
+
+                INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '2');
                 ",
             )?;
             Ok(())
@@ -500,6 +526,12 @@ impl Storage {
                     msg.timestamp,
                     msg.signature,
                 ],
+            )?;
+
+            conn.execute(
+                "INSERT INTO messages_fts (message_id, conversation_id, sender_name, plain_text)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![msg.id, msg.conversation_id, msg.sender_name, plain_text],
             )?;
 
             let preview = if plain_text.is_empty() {
@@ -822,6 +854,345 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    pub fn replace_identity(&self, backup: &IdentityBackup) -> Result<UserProfile, StorageError> {
+        self.with_conn(|conn| {
+            let numeric_id = resolve_numeric_id_inner(conn, "user", &backup.keypair.public_hex)?;
+            let now = Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, avatar_blob, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                    public_hex = excluded.public_hex,
+                    secret_hex = excluded.secret_hex,
+                    numeric_id = excluded.numeric_id,
+                    nickname = excluded.nickname",
+                params![
+                    backup.keypair.public_hex,
+                    backup.keypair.secret_hex,
+                    numeric_id,
+                    backup.nickname,
+                    now
+                ],
+            )?;
+            Ok(UserProfile {
+                id: backup.keypair.public_hex.clone(),
+                numeric_id,
+                nickname: backup.nickname.clone(),
+                avatar_blob: None,
+                kind: SenderKind::Human,
+                online: true,
+            })
+        })
+    }
+
+    pub fn set_conversation_flags(
+        &self,
+        conv_id: &str,
+        pinned: Option<bool>,
+        muted: Option<bool>,
+    ) -> Result<Option<Conversation>, StorageError> {
+        self.with_conn(|conn| {
+            if let Some(p) = pinned {
+                conn.execute(
+                    "UPDATE conversations SET pinned = ?1 WHERE id = ?2",
+                    params![p as i32, conv_id],
+                )?;
+            }
+            if let Some(m) = muted {
+                conn.execute(
+                    "UPDATE conversations SET muted = ?1 WHERE id = ?2",
+                    params![m as i32, conv_id],
+                )?;
+            }
+            conn.query_row(
+                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                 FROM conversations WHERE id = ?1",
+                params![conv_id],
+                row_to_conversation,
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    pub fn update_group_info(
+        &self,
+        group_id: &str,
+        title: Option<&str>,
+        announcement: Option<&str>,
+    ) -> Result<Option<Conversation>, StorageError> {
+        self.with_conn(|conn| {
+            if let Some(t) = title {
+                conn.execute(
+                    "UPDATE conversations SET title = ?1 WHERE id = ?2",
+                    params![t, group_id],
+                )?;
+            }
+            if let Some(a) = announcement {
+                conn.execute(
+                    "UPDATE conversations SET announcement = ?1 WHERE id = ?2",
+                    params![a, group_id],
+                )?;
+            }
+            conn.query_row(
+                "SELECT id, numeric_id, kind, title, announcement, group_mode, pinned, muted,
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                 FROM conversations WHERE id = ?1",
+                params![group_id],
+                row_to_conversation,
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    pub fn delete_message_local(&self, message_id: &str) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM messages_fts WHERE message_id = ?1", params![message_id])?;
+            conn.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+            Ok(())
+        })
+    }
+
+    /// Searches messages via SQLite FTS5, with automatic substring fallback for CJK queries.
+    pub fn search_messages(
+        &self,
+        query: &str,
+        conversation_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, StorageError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let capped = limit.clamp(1, 200) as i64;
+        self.with_conn(|conn| {
+            let escaped_fts = format!("\"{}\"", trimmed.replace('"', "\"\""));
+            let mut results = Vec::new();
+            let fts_res: rusqlite::Result<Vec<ChatMessage>> = if let Some(cid) = conversation_id {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.numeric_id, m.conversation_id, m.sender_id, m.sender_numeric_id, m.sender_name,
+                            m.sender_kind, m.segments_json, m.status, m.hop_count, m.origin_bot_id, m.timestamp, m.signature
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE messages_fts MATCH ?1 AND m.conversation_id = ?2
+                     ORDER BY m.timestamp DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![escaped_fts, cid, capped], row_to_message)?;
+                rows.collect()
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.numeric_id, m.conversation_id, m.sender_id, m.sender_numeric_id, m.sender_name,
+                            m.sender_kind, m.segments_json, m.status, m.hop_count, m.origin_bot_id, m.timestamp, m.signature
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY m.timestamp DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![escaped_fts, capped], row_to_message)?;
+                rows.collect()
+            };
+
+            if let Ok(list) = fts_res {
+                results = list;
+            }
+
+            // Fallback for CJK substrings not segmented by unicode61 whitespace tokenizer.
+            if results.is_empty() {
+                let like_pattern = format!("%{trimmed}%");
+                if let Some(cid) = conversation_id {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, numeric_id, conversation_id, sender_id, sender_numeric_id, sender_name,
+                                sender_kind, segments_json, status, hop_count, origin_bot_id, timestamp, signature
+                         FROM messages
+                         WHERE conversation_id = ?1 AND (plain_text LIKE ?2 OR sender_name LIKE ?2)
+                         ORDER BY timestamp DESC LIMIT ?3",
+                    )?;
+                    let rows = stmt.query_map(params![cid, like_pattern, capped], row_to_message)?;
+                    for item in rows {
+                        results.push(item?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, numeric_id, conversation_id, sender_id, sender_numeric_id, sender_name,
+                                sender_kind, segments_json, status, hop_count, origin_bot_id, timestamp, signature
+                         FROM messages
+                         WHERE plain_text LIKE ?1 OR sender_name LIKE ?1
+                         ORDER BY timestamp DESC LIMIT ?2",
+                    )?;
+                    let rows = stmt.query_map(params![like_pattern, capped], row_to_message)?;
+                    for item in rows {
+                        results.push(item?);
+                    }
+                }
+            }
+            Ok(results)
+        })
+    }
+
+    pub fn set_reaction(
+        &self,
+        message_id: &str,
+        user_id: &str,
+        emoji: &str,
+        add: Option<bool>,
+    ) -> Result<(bool, Vec<MessageReaction>), StorageError> {
+        self.with_conn(|conn| {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM message_reactions WHERE message_id = ?1 AND user_id = ?2 AND emoji = ?3",
+                    params![message_id, user_id, emoji],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+
+            let should_add = add.unwrap_or(!exists);
+            if should_add {
+                let now = Utc::now().timestamp_millis();
+                conn.execute(
+                    "INSERT OR REPLACE INTO message_reactions (message_id, user_id, emoji, timestamp)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![message_id, user_id, emoji, now],
+                )?;
+            } else {
+                conn.execute(
+                    "DELETE FROM message_reactions WHERE message_id = ?1 AND user_id = ?2 AND emoji = ?3",
+                    params![message_id, user_id, emoji],
+                )?;
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT message_id, user_id, emoji, timestamp
+                 FROM message_reactions WHERE message_id = ?1 ORDER BY timestamp ASC",
+            )?;
+            let rows = stmt.query_map(params![message_id], |row| {
+                Ok(MessageReaction {
+                    message_id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    emoji: row.get(2)?,
+                    timestamp: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok((should_add, out))
+        })
+    }
+
+    pub fn list_reactions_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<HashMap<String, Vec<MessageReaction>>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.message_id, r.user_id, r.emoji, r.timestamp
+                 FROM message_reactions r
+                 JOIN messages m ON m.id = r.message_id
+                 WHERE m.conversation_id = ?1
+                 ORDER BY r.timestamp ASC",
+            )?;
+            let rows = stmt.query_map(params![conversation_id], |row| {
+                Ok(MessageReaction {
+                    message_id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    emoji: row.get(2)?,
+                    timestamp: row.get(3)?,
+                })
+            })?;
+            let mut map: HashMap<String, Vec<MessageReaction>> = HashMap::new();
+            for item in rows {
+                let r = item?;
+                map.entry(r.message_id.clone()).or_default().push(r);
+            }
+            Ok(map)
+        })
+    }
+
+    pub fn upsert_moderation(&self, state: &GroupModerationState) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO group_moderation (group_id, user_id, muted_until, kicked)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(group_id, user_id) DO UPDATE SET
+                    muted_until = excluded.muted_until,
+                    kicked = excluded.kicked",
+                params![
+                    state.group_id,
+                    state.user_id,
+                    state.muted_until,
+                    state.kicked as i32
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_moderation(
+        &self,
+        group_id: &str,
+        user_id: &str,
+    ) -> Result<Option<GroupModerationState>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT group_id, user_id, muted_until, kicked
+                 FROM group_moderation WHERE group_id = ?1 AND user_id = ?2",
+                params![group_id, user_id],
+                |row| {
+                    Ok(GroupModerationState {
+                        group_id: row.get(0)?,
+                        user_id: row.get(1)?,
+                        muted_until: row.get(2)?,
+                        kicked: row.get::<_, i32>(3)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Evicts oldest-accessed cached blobs from disk and SQLite until total size <= `max_total_bytes`.
+    pub fn prune_blobs_lru(&self, max_total_bytes: u64) -> Result<usize, StorageError> {
+        let to_delete: Vec<String> = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT hash, size FROM blobs ORDER BY last_accessed_at ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })?;
+            let mut entries = Vec::new();
+            let mut total: u64 = 0;
+            for item in rows {
+                let (h, sz) = item?;
+                total = total.saturating_add(sz);
+                entries.push((h, sz));
+            }
+            let mut evict = Vec::new();
+            for (h, sz) in entries {
+                if total <= max_total_bytes {
+                    break;
+                }
+                total = total.saturating_sub(sz);
+                evict.push(h);
+            }
+            for h in &evict {
+                conn.execute("DELETE FROM blobs WHERE hash = ?1", params![h])?;
+            }
+            Ok(evict)
+        })?;
+
+        for h in &to_delete {
+            if let Ok(path) = self.blobs.blob_path(h) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        Ok(to_delete.len())
     }
 }
 
