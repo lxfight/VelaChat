@@ -26,6 +26,14 @@ pub enum StorageError {
     LockPoisoned,
 }
 
+#[derive(Debug, Clone)]
+pub struct GroupP2pMeta {
+    pub group_id: String,
+    pub topic_hex: String,
+    pub bootstrap_peers: Vec<String>,
+    pub latest_ticket: String,
+}
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
@@ -167,6 +175,14 @@ impl Storage {
                     size INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
                     last_accessed_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS group_p2p_meta (
+                    group_id TEXT PRIMARY KEY,
+                    topic_hex TEXT NOT NULL,
+                    bootstrap_peers_json TEXT NOT NULL DEFAULT '[]',
+                    latest_ticket TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (group_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
 
                 INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '1');
@@ -712,6 +728,101 @@ impl Storage {
         });
         Ok(self.blobs.get_bytes(hash)?)
     }
+
+    pub fn has_blob(&self, hash: &str) -> bool {
+        self.blobs
+            .blob_path(hash)
+            .map(|p| p.is_file())
+            .unwrap_or(false)
+    }
+
+    pub fn list_messages_since(
+        &self,
+        conversation_id: &str,
+        since_timestamp: i64,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, numeric_id, conversation_id, sender_id, sender_numeric_id, sender_name,
+                        sender_kind, segments_json, status, hop_count, origin_bot_id, timestamp, signature
+                 FROM messages
+                 WHERE conversation_id = ?1 AND timestamp >= ?2
+                 ORDER BY timestamp ASC, numeric_id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![conversation_id, since_timestamp, limit as i64],
+                row_to_message,
+            )?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_group_p2p_meta(&self, meta: &GroupP2pMeta) -> Result<(), StorageError> {
+        let peers_json = serde_json::to_string(&meta.bootstrap_peers)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO group_p2p_meta (group_id, topic_hex, bootstrap_peers_json, latest_ticket)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(group_id) DO UPDATE SET
+                    topic_hex = excluded.topic_hex,
+                    bootstrap_peers_json = excluded.bootstrap_peers_json,
+                    latest_ticket = excluded.latest_ticket",
+                params![meta.group_id, meta.topic_hex, peers_json, meta.latest_ticket],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_group_p2p_meta(&self, group_id: &str) -> Result<Option<GroupP2pMeta>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT group_id, topic_hex, bootstrap_peers_json, latest_ticket
+                 FROM group_p2p_meta WHERE group_id = ?1",
+                params![group_id],
+                row_to_p2p_meta,
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    pub fn list_group_p2p_metas(&self) -> Result<Vec<GroupP2pMeta>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT group_id, topic_hex, bootstrap_peers_json, latest_ticket FROM group_p2p_meta",
+            )?;
+            let rows = stmt.query_map([], row_to_p2p_meta)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn add_group_bootstrap_peer(
+        &self,
+        group_id: &str,
+        peer_addr: &str,
+    ) -> Result<(), StorageError> {
+        if let Some(mut meta) = self.get_group_p2p_meta(group_id)? {
+            if !meta.bootstrap_peers.iter().any(|p| p == peer_addr) {
+                meta.bootstrap_peers.push(peer_addr.to_string());
+                if meta.bootstrap_peers.len() > 16 {
+                    let excess = meta.bootstrap_peers.len() - 16;
+                    meta.bootstrap_peers.drain(0..excess);
+                }
+                self.upsert_group_p2p_meta(&meta)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn resolve_numeric_id_inner(
@@ -818,6 +929,17 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         origin_bot_id: row.get(10)?,
         timestamp: row.get(11)?,
         signature: row.get(12)?,
+    })
+}
+
+fn row_to_p2p_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupP2pMeta> {
+    let peers_json: String = row.get(2)?;
+    let bootstrap_peers: Vec<String> = serde_json::from_str(&peers_json).unwrap_or_default();
+    Ok(GroupP2pMeta {
+        group_id: row.get(0)?,
+        topic_hex: row.get(1)?,
+        bootstrap_peers,
+        latest_ticket: row.get(3)?,
     })
 }
 

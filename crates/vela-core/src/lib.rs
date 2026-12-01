@@ -13,17 +13,27 @@ use vela_onebot::{
 };
 use vela_protocol::{
     AppCommand, BotConfig, BotConnectionState, BotTriggerMode, ChatMessage, Conversation,
-    ConversationKind, GroupMember, GroupMode, LocalKeypair, MemberRole, MessageSegment,
-    MessageStatus, ProtocolLogEntry, SenderKind, UiEvent, UserProfile, WireEnvelope,
+    ConversationKind, GroupInviteTicket, GroupMember, GroupMode, LocalKeypair, MemberRole,
+    MessageSegment, MessageStatus, ProtocolLogEntry, SenderKind, UiEvent, UserProfile,
+    WireEnvelope,
 };
-use vela_storage::{BlobMeta, Storage};
-use vela_transport::{ImTransport, LocalTransport};
+use vela_storage::{BlobMeta, GroupP2pMeta, Storage};
+use vela_transport::{ImTransport, IrohTransport, LocalTransport};
+
+pub use vela_transport::{IrohConfig, IrohRelayConfig};
+
+#[derive(Debug, Clone)]
+pub enum TransportMode {
+    LocalOnly,
+    Iroh(IrohConfig),
+}
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     pub data_dir: PathBuf,
     pub default_nickname: String,
     pub create_default_group: bool,
+    pub transport: TransportMode,
 }
 
 impl CoreConfig {
@@ -33,6 +43,7 @@ impl CoreConfig {
             data_dir: base.join("VelaChat"),
             default_nickname: "Vela 用户".to_string(),
             create_default_group: true,
+            transport: TransportMode::Iroh(IrohConfig::default()),
         }
     }
 }
@@ -56,7 +67,27 @@ pub struct VelaCore {
 
 impl VelaCore {
     pub async fn start(config: CoreConfig) -> Result<Self> {
-        Self::start_with_transport(config, Arc::new(LocalTransport::new())).await
+        let storage = Storage::open(&config.data_dir)
+            .with_context(|| format!("failed to open storage at {:?}", config.data_dir))?;
+        let (keypair, profile) = storage.load_or_create_identity(&config.default_nickname)?;
+
+        let transport: Arc<dyn ImTransport> = match &config.transport {
+            TransportMode::LocalOnly => Arc::new(LocalTransport::new()),
+            TransportMode::Iroh(iroh_cfg) => {
+                match IrohTransport::start(keypair.clone(), storage.clone(), iroh_cfg.clone()).await
+                {
+                    Ok(t) => Arc::new(t),
+                    Err(err) => {
+                        tracing::error!(
+                            "failed to start IrohTransport ({err}); falling back to LocalTransport"
+                        );
+                        Arc::new(LocalTransport::new())
+                    }
+                }
+            }
+        };
+
+        Self::start_initialized(config, storage, keypair, profile, transport).await
     }
 
     pub async fn start_with_transport(
@@ -66,7 +97,16 @@ impl VelaCore {
         let storage = Storage::open(&config.data_dir)
             .with_context(|| format!("failed to open storage at {:?}", config.data_dir))?;
         let (keypair, profile) = storage.load_or_create_identity(&config.default_nickname)?;
+        Self::start_initialized(config, storage, keypair, profile, transport).await
+    }
 
+    async fn start_initialized(
+        config: CoreConfig,
+        storage: Storage,
+        keypair: LocalKeypair,
+        profile: UserProfile,
+        transport: Arc<dyn ImTransport>,
+    ) -> Result<Self> {
         let media_proxy = LocalMediaProxy::start(storage.clone())
             .await
             .context("failed to start local loopback media proxy")?;
@@ -83,7 +123,7 @@ impl VelaCore {
             storage,
             transport,
             keypair,
-            profile: RwLock::new(profile.clone()),
+            profile: RwLock::new(profile),
             bot_states: RwLock::new(initial_states),
             events_tx,
             gateway: RwLock::new(None),
@@ -114,6 +154,30 @@ impl VelaCore {
         }
 
         core.spawn_inbound_transport_loop();
+
+        // Automatically rejoin persisted P2P groups on boot and trigger catch-up sync.
+        if let Ok(p2p_metas) = core.inner.storage.list_group_p2p_metas() {
+            for meta in p2p_metas {
+                if let Ok(raw) = hex::decode(&meta.topic_hex) {
+                    if let Ok(topic_bytes) = <[u8; 32]>::try_from(raw) {
+                        if core
+                            .inner
+                            .transport
+                            .join_p2p_group(&meta.group_id, topic_bytes, meta.bootstrap_peers)
+                            .await
+                            .is_ok()
+                        {
+                            let sync_core = core.clone();
+                            let gid = meta.group_id.clone();
+                            tokio::spawn(async move {
+                                let _ = sync_core.sync_group_history(&gid).await;
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(core)
     }
 
@@ -123,6 +187,14 @@ impl VelaCore {
 
     pub fn media_base_url(&self) -> &str {
         &self.inner.media_base_url
+    }
+
+    pub fn transport_kind(&self) -> &'static str {
+        self.inner.transport.kind_name()
+    }
+
+    pub fn node_id(&self) -> Option<String> {
+        self.inner.transport.node_id()
     }
 
     pub fn profile(&self) -> UserProfile {
@@ -160,8 +232,30 @@ impl VelaCore {
             .collect())
     }
 
+    pub fn get_group_ticket(&self, group_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .inner
+            .storage
+            .get_group_p2p_meta(group_id)?
+            .map(|m| m.latest_ticket)
+            .filter(|t| !t.is_empty()))
+    }
+
     pub fn import_blob_file(&self, path: impl AsRef<Path>) -> Result<BlobMeta> {
         Ok(self.inner.storage.put_blob_file(path)?)
+    }
+
+    pub fn import_blob_bytes(
+        &self,
+        bytes: &[u8],
+        filename: Option<String>,
+        mime: Option<String>,
+    ) -> Result<BlobMeta> {
+        Ok(self.inner.storage.put_blob_bytes(bytes, filename, mime)?)
+    }
+
+    pub fn read_blob_bytes(&self, hash: &str) -> Result<Vec<u8>> {
+        Ok(self.inner.storage.get_blob_bytes(hash)?)
     }
 
     pub fn blob_path(&self, hash: &str) -> Result<PathBuf> {
@@ -250,6 +344,23 @@ impl VelaCore {
                 };
                 self.send_user_message(&conversation_id, vec![seg]).await?;
             }
+            AppCommand::UpgradeGroupToP2p { group_id } => {
+                if let Err(err) = self.upgrade_group_to_p2p(&group_id).await {
+                    self.emit(UiEvent::ErrorNotice {
+                        message: format!("开启群联机失败: {err}"),
+                    });
+                }
+            }
+            AppCommand::JoinGroupByTicket { ticket } => {
+                if let Err(err) = self.join_group_by_ticket(&ticket).await {
+                    self.emit(UiEvent::ErrorNotice {
+                        message: format!("通过口令加群失败: {err}"),
+                    });
+                }
+            }
+            AppCommand::SyncGroupHistory { group_id } => {
+                let _ = self.sync_group_history(&group_id).await;
+            }
         }
         Ok(())
     }
@@ -302,6 +413,225 @@ impl VelaCore {
         Ok(conv)
     }
 
+    /// Upgrades a local group to a P2P gossip group and returns its shareable `vela1:...` invite ticket.
+    pub async fn upgrade_group_to_p2p(&self, group_id: &str) -> Result<String> {
+        let mut conv = self
+            .inner
+            .storage
+            .get_conversation(group_id)?
+            .ok_or_else(|| anyhow!("group {group_id} not found"))?;
+        if conv.kind != ConversationKind::Group {
+            return Err(anyhow!("only group conversations can be upgraded to P2P"));
+        }
+
+        let self_addr = self
+            .inner
+            .transport
+            .export_self_addr()?
+            .ok_or_else(|| anyhow!("current transport does not support P2P"))?;
+
+        let existing_meta = self.inner.storage.get_group_p2p_meta(group_id)?;
+        let topic_bytes = match &existing_meta {
+            Some(m) => {
+                let raw = hex::decode(&m.topic_hex)?;
+                <[u8; 32]>::try_from(raw)
+                    .unwrap_or_else(|_| GroupInviteTicket::topic_bytes_for_group(group_id))
+            }
+            None => GroupInviteTicket::topic_bytes_for_group(group_id),
+        };
+        let topic_hex = hex::encode(topic_bytes);
+
+        let mut bootstrap_peers = existing_meta
+            .map(|m| m.bootstrap_peers)
+            .unwrap_or_default();
+        if !bootstrap_peers.iter().any(|p| p == &self_addr) {
+            bootstrap_peers.insert(0, self_addr.clone());
+        }
+
+        self.inner
+            .transport
+            .join_p2p_group(group_id, topic_bytes, bootstrap_peers.clone())
+            .await?;
+
+        let ticket_obj = GroupInviteTicket {
+            group_id: conv.id.clone(),
+            title: conv.title.clone(),
+            topic_hex: topic_hex.clone(),
+            bootstrap_peers: bootstrap_peers.clone(),
+        };
+        let ticket = ticket_obj.encode()?;
+
+        conv.group_mode = GroupMode::P2p;
+        self.inner.storage.upsert_conversation(&conv)?;
+        self.inner.storage.upsert_group_p2p_meta(&GroupP2pMeta {
+            group_id: conv.id.clone(),
+            topic_hex,
+            bootstrap_peers,
+            latest_ticket: ticket.clone(),
+        })?;
+
+        self.emit(UiEvent::ConversationUpdated(conv));
+        self.emit(UiEvent::GroupTicketGenerated {
+            group_id: group_id.to_string(),
+            ticket: ticket.clone(),
+        });
+        Ok(ticket)
+    }
+
+    /// Joins an existing P2P group using a `vela1:...` invite ticket, triggers catch-up history sync,
+    /// and announces this node's presence to the group.
+    pub async fn join_group_by_ticket(&self, ticket_str: &str) -> Result<Conversation> {
+        let ticket = GroupInviteTicket::decode(ticket_str)?;
+        let topic_bytes = ticket.topic_bytes()?;
+        let now = Utc::now().timestamp_millis();
+
+        let conv = match self.inner.storage.get_conversation(&ticket.group_id)? {
+            Some(mut existing) => {
+                existing.group_mode = GroupMode::P2p;
+                self.inner.storage.upsert_conversation(&existing)?;
+                existing
+            }
+            None => {
+                let numeric_id = self
+                    .inner
+                    .storage
+                    .resolve_numeric_id("group", &ticket.group_id)?;
+                let conv = Conversation {
+                    id: ticket.group_id.clone(),
+                    numeric_id,
+                    kind: ConversationKind::Group,
+                    title: ticket.title.clone(),
+                    announcement: String::new(),
+                    group_mode: GroupMode::P2p,
+                    pinned: false,
+                    muted: false,
+                    unread_count: 0,
+                    has_mention: false,
+                    last_message_preview: String::new(),
+                    last_message_at: now,
+                    created_at: now,
+                };
+                self.inner.storage.upsert_conversation(&conv)?;
+                conv
+            }
+        };
+
+        let me = self.profile();
+        let my_member = GroupMember {
+            group_id: conv.id.clone(),
+            user_id: me.id,
+            numeric_id: me.numeric_id,
+            nickname: me.nickname.clone(),
+            card: me.nickname,
+            kind: SenderKind::Human,
+            role: MemberRole::Member,
+            online: true,
+        };
+        self.inner.storage.upsert_group_member(&my_member)?;
+
+        self.inner.storage.upsert_group_p2p_meta(&GroupP2pMeta {
+            group_id: conv.id.clone(),
+            topic_hex: ticket.topic_hex.clone(),
+            bootstrap_peers: ticket.bootstrap_peers.clone(),
+            latest_ticket: ticket_str.trim().to_string(),
+        })?;
+
+        self.inner
+            .transport
+            .join_p2p_group(&conv.id, topic_bytes, ticket.bootstrap_peers.clone())
+            .await?;
+
+        // Pull missing history, members, and referenced media blobs from bootstrap peers.
+        let _ = self.sync_group_history(&conv.id).await;
+
+        // Announce ourselves (and our peer address) to the group so others can see us and fetch our blobs.
+        let self_addr = self.inner.transport.export_self_addr().ok().flatten();
+        let _ = self
+            .inner
+            .transport
+            .publish(
+                &conv.id,
+                WireEnvelope::MemberAnnounce {
+                    group_id: conv.id.clone(),
+                    member: my_member,
+                    peer_addr: self_addr,
+                },
+            )
+            .await;
+
+        let latest_conv = self
+            .inner
+            .storage
+            .get_conversation(&conv.id)?
+            .unwrap_or(conv);
+        self.emit(UiEvent::ConversationUpdated(latest_conv.clone()));
+        let members = self.inner.storage.list_group_members(&latest_conv.id)?;
+        self.emit(UiEvent::GroupMembersUpdated {
+            group_id: latest_conv.id.clone(),
+            members,
+        });
+        Ok(latest_conv)
+    }
+
+    /// Performs incremental catch-up history sync from known group bootstrap peers.
+    pub async fn sync_group_history(&self, group_id: &str) -> Result<usize> {
+        let Some(meta) = self.inner.storage.get_group_p2p_meta(group_id)? else {
+            return Ok(0);
+        };
+        let since_ts = self
+            .inner
+            .storage
+            .list_messages(group_id, 1)?
+            .last()
+            .map(|m| m.timestamp)
+            .unwrap_or(0);
+
+        let mut synced_count = 0usize;
+        for peer_addr in &meta.bootstrap_peers {
+            match self
+                .inner
+                .transport
+                .fetch_history(peer_addr, group_id, since_ts, 200)
+                .await
+            {
+                Ok(Some((messages, members))) => {
+                    for member in members {
+                        let _ = self.inner.storage.upsert_group_member(&member);
+                    }
+                    let all_members = self.inner.storage.list_group_members(group_id)?;
+                    self.emit(UiEvent::GroupMembersUpdated {
+                        group_id: group_id.to_string(),
+                        members: all_members,
+                    });
+
+                    for mut msg in messages {
+                        // Ensure local numeric_id assignment doesn't collide across nodes.
+                        msg.numeric_id = 0;
+                        let (inserted, numeric_id) =
+                            self.inner.storage.insert_message(&msg, false, false)?;
+                        if inserted {
+                            msg.numeric_id = numeric_id;
+                            synced_count += 1;
+                            self.ensure_message_blobs_from_peers(&msg, &[peer_addr.clone()])
+                                .await;
+                            self.emit(UiEvent::MessageAppended(msg));
+                        }
+                    }
+
+                    if let Some(updated_conv) = self.inner.storage.get_conversation(group_id)? {
+                        self.emit(UiEvent::ConversationUpdated(updated_conv));
+                    }
+                    break;
+                }
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::debug!(group_id, "catch-up sync with peer failed: {err}");
+                }
+            }
+        }
+        Ok(synced_count)
+    }
+
     pub async fn open_private_bot_chat(&self, bot_id: &str) -> Result<Conversation> {
         let bot = self
             .inner
@@ -339,11 +669,8 @@ impl VelaCore {
             .storage
             .get_bot(bot_id)?
             .ok_or_else(|| anyhow!("bot {bot_id} not found"))?;
-        let online = matches!(
-            self.bot_state(bot_id),
-            BotConnectionState::Connected
-        );
-        self.inner.storage.upsert_group_member(&GroupMember {
+        let online = matches!(self.bot_state(bot_id), BotConnectionState::Connected);
+        let member = GroupMember {
             group_id: group_id.to_string(),
             user_id: bot.id,
             numeric_id: bot.numeric_id,
@@ -352,12 +679,28 @@ impl VelaCore {
             kind: SenderKind::Bot,
             role: MemberRole::Member,
             online,
-        })?;
+        };
+        self.inner.storage.upsert_group_member(&member)?;
         let members = self.inner.storage.list_group_members(group_id)?;
         self.emit(UiEvent::GroupMembersUpdated {
             group_id: group_id.to_string(),
             members,
         });
+
+        // Announce hosted bot to P2P peers if this group is already online.
+        let self_addr = self.inner.transport.export_self_addr().ok().flatten();
+        let _ = self
+            .inner
+            .transport
+            .publish(
+                group_id,
+                WireEnvelope::MemberAnnounce {
+                    group_id: group_id.to_string(),
+                    member,
+                    peer_addr: self_addr,
+                },
+            )
+            .await;
         Ok(())
     }
 
@@ -504,9 +847,50 @@ impl VelaCore {
         if let Some(gw) = self.gateway() {
             gw.stop_all().await;
         }
+        self.inner.transport.shutdown().await;
         let mut proxy = self.inner.media_proxy.lock().await;
         if let Some(p) = proxy.take() {
             p.shutdown();
+        }
+    }
+
+    async fn ensure_message_blobs_from_peers(&self, msg: &ChatMessage, peer_addrs: &[String]) {
+        let hashes: Vec<String> = msg
+            .segments
+            .iter()
+            .filter_map(|seg| match seg {
+                MessageSegment::Image {
+                    blob_hash: Some(h), ..
+                }
+                | MessageSegment::File {
+                    blob_hash: Some(h), ..
+                } => Some(h.clone()),
+                _ => None,
+            })
+            .collect();
+
+        for hash in hashes {
+            if self.inner.storage.has_blob(&hash) {
+                continue;
+            }
+            for addr in peer_addrs {
+                if let Ok(Some((bytes, filename, mime))) =
+                    self.inner.transport.fetch_blob(addr, &hash).await
+                {
+                    if self
+                        .inner
+                        .storage
+                        .put_blob_bytes(&bytes, filename, mime)
+                        .is_ok()
+                    {
+                        self.emit(UiEvent::MediaReady {
+                            conversation_id: msg.conversation_id.clone(),
+                            blob_hash: hash.clone(),
+                        });
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -542,6 +926,7 @@ impl VelaCore {
                 }
             }
             ConversationKind::Group => {
+                // Only locally hosted bots present in `storage.bots` are triggered (single-host rule).
                 let members = self
                     .inner
                     .storage
@@ -559,17 +944,14 @@ impl VelaCore {
             if !bot.enabled || bot.trigger_mode == BotTriggerMode::Disabled {
                 continue;
             }
-            // Never echo a bot's own message back to itself.
             if msg.origin_bot_id.as_deref() == Some(bot.id.as_str()) {
                 continue;
             }
-            // Anti-loop protection for multi-bot conversations.
             if msg.sender_kind == SenderKind::Bot {
                 if !bot.respond_to_other_bots || msg.hop_count >= bot.max_bot_hops {
                     continue;
                 }
             }
-            // Trigger mode check for group conversations.
             if conv.kind == ConversationKind::Group
                 && bot.trigger_mode == BotTriggerMode::MentionOnly
                 && !message_mentions_bot(&msg.segments, &bot)
@@ -584,7 +966,9 @@ impl VelaCore {
 
     async fn handle_bot_api(&self, bot_id: &str, req: OneBotApiRequest) -> Value {
         let echo = req.echo.clone();
-        let result = self.dispatch_onebot_action(bot_id, &req.action, &req.params).await;
+        let result = self
+            .dispatch_onebot_action(bot_id, &req.action, &req.params)
+            .await;
         match result {
             Ok(data) => {
                 let mut resp = json!({
@@ -694,7 +1078,8 @@ impl VelaCore {
                     .get_message_by_numeric_id(msg_num)?
                     .ok_or_else(|| anyhow!("message {msg_num} not found"))?;
                 let conv = self.inner.storage.get_conversation(&msg.conversation_id)?;
-                let (segs, raw) = to_onebot_segments(&msg.segments, Some(&self.inner.media_base_url));
+                let (segs, raw) =
+                    to_onebot_segments(&msg.segments, Some(&self.inner.media_base_url));
                 Ok(json!({
                     "time": msg.timestamp / 1000,
                     "message_type": match conv.map(|c| c.kind) {
@@ -804,10 +1189,7 @@ impl VelaCore {
                 }]))
             }
             "get_stranger_info" => {
-                let user_num = params
-                    .get("user_id")
-                    .and_then(value_as_i64)
-                    .unwrap_or(0);
+                let user_num = params.get("user_id").and_then(value_as_i64).unwrap_or(0);
                 let me = self.profile();
                 let nickname = if user_num == me.numeric_id {
                     me.nickname
@@ -851,13 +1233,14 @@ impl VelaCore {
         let now = Utc::now().timestamp_millis();
         let msg_id = Uuid::now_v7().to_string();
 
-        // Compute hop_count from the latest message in the conversation if it came from another bot.
         let last_hop = self
             .inner
             .storage
             .list_messages(&conv.id, 1)?
             .last()
-            .filter(|m| m.sender_kind == SenderKind::Bot && m.origin_bot_id.as_deref() != Some(&bot.id))
+            .filter(|m| {
+                m.sender_kind == SenderKind::Bot && m.origin_bot_id.as_deref() != Some(&bot.id)
+            })
             .map(|m| m.hop_count.saturating_add(1))
             .unwrap_or(1);
 
@@ -888,14 +1271,12 @@ impl VelaCore {
             self.emit(UiEvent::ConversationUpdated(updated_conv));
         }
 
-        // Broadcast Bot's reply to P2P peers on behalf of the host node.
         let _ = self
             .inner
             .transport
             .publish(&conv.id, WireEnvelope::Message(msg.clone()))
             .await;
 
-        // Route to other bots in the same group only if anti-loop policy allows it.
         self.route_message_to_bots(conv, &msg).await;
         Ok(msg)
     }
@@ -921,17 +1302,32 @@ impl VelaCore {
                             }
                             _ => false,
                         });
+
+                        // Assign a fresh local sequential numeric_id on this node.
+                        msg.numeric_id = 0;
+
                         if let Ok((inserted, numeric_id)) =
                             core.inner.storage.insert_message(&msg, true, mentions_me)
                         {
                             if inserted {
                                 msg.numeric_id = numeric_id;
+
+                                // Fetch missing image/file blobs from known group peers before forwarding to local Bots.
+                                if let Ok(Some(meta)) =
+                                    core.inner.storage.get_group_p2p_meta(&msg.conversation_id)
+                                {
+                                    core.ensure_message_blobs_from_peers(
+                                        &msg,
+                                        &meta.bootstrap_peers,
+                                    )
+                                    .await;
+                                }
+
                                 core.emit(UiEvent::MessageAppended(msg.clone()));
                                 if let Ok(Some(conv)) =
                                     core.inner.storage.get_conversation(&msg.conversation_id)
                                 {
                                     core.emit(UiEvent::ConversationUpdated(conv.clone()));
-                                    // Only trigger locally hosted bots for inbound peer messages.
                                     core.route_message_to_bots(&conv, &msg).await;
                                 }
                             }
@@ -953,6 +1349,23 @@ impl VelaCore {
                                 message_id,
                                 status: MessageStatus::Recalled,
                             });
+                        }
+                    }
+                    WireEnvelope::MemberAnnounce {
+                        group_id,
+                        member,
+                        peer_addr,
+                    } => {
+                        if let Some(addr) = peer_addr {
+                            let _ = core
+                                .inner
+                                .storage
+                                .add_group_bootstrap_peer(&group_id, &addr);
+                        }
+                        if core.inner.storage.upsert_group_member(&member).is_ok() {
+                            if let Ok(members) = core.inner.storage.list_group_members(&group_id) {
+                                core.emit(UiEvent::GroupMembersUpdated { group_id, members });
+                            }
                         }
                     }
                 }

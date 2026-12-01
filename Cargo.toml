@@ -29,6 +29,9 @@ async-trait = "0.1"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "url"] }
 axum = "0.8"
+iroh = "1"
+iroh-gossip = "0.103"
+bytes = "1"
 
 # Serialization & data
 serde = { version = "1", features = ["derive"] }

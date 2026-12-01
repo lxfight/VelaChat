@@ -48,6 +48,15 @@ pub enum AppCommand {
         conversation_id: String,
         path: String,
     },
+    UpgradeGroupToP2p {
+        group_id: String,
+    },
+    JoinGroupByTicket {
+        ticket: String,
+    },
+    SyncGroupHistory {
+        group_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +77,14 @@ pub enum UiEvent {
     GroupMembersUpdated {
         group_id: String,
         members: Vec<GroupMember>,
+    },
+    GroupTicketGenerated {
+        group_id: String,
+        ticket: String,
+    },
+    MediaReady {
+        conversation_id: String,
+        blob_hash: String,
     },
     BotStatusChanged {
         bot_id: String,
@@ -91,5 +108,10 @@ pub enum WireEnvelope {
         message_id: String,
         operator_id: String,
         timestamp: i64,
+    },
+    MemberAnnounce {
+        group_id: String,
+        member: GroupMember,
+        peer_addr: Option<String>,
     },
 }

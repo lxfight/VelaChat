@@ -130,4 +130,16 @@ impl CoreBridge {
     pub fn media_base_url(&self) -> String {
         self.core.media_base_url().to_string()
     }
+
+    pub fn transport_kind(&self) -> &'static str {
+        self.core.transport_kind()
+    }
+
+    pub fn node_id(&self) -> Option<String> {
+        self.core.node_id()
+    }
+
+    pub fn get_group_ticket(&self, group_id: &str) -> Option<String> {
+        self.core.get_group_ticket(group_id).ok().flatten()
+    }
 }

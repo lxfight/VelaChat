@@ -6,6 +6,17 @@ license.workspace = true
 
 [dependencies]
 vela-protocol.workspace = true
+vela-storage.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+hex.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+iroh.workspace = true
+iroh-gossip.workspace = true

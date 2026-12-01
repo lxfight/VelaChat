@@ -8,7 +8,7 @@ use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use uuid::Uuid;
-use vela_core::{CoreConfig, VelaCore};
+use vela_core::{CoreConfig, TransportMode, VelaCore};
 use vela_protocol::{BotConfig, MessageSegment, SenderKind, UiEvent};
 
 /// BB-01: Pure black-box end-to-end test simulating an external AstrBot (aiocqhttp)
@@ -144,6 +144,7 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
         data_dir: temp_dir.clone(),
         default_nickname: "测试用户".into(),
         create_default_group: false,
+        transport: TransportMode::LocalOnly,
     })
     .await
     .unwrap();
@@ -230,6 +231,7 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
         data_dir: temp_dir.clone(),
         default_nickname: "另一个名字".into(),
         create_default_group: false,
+        transport: TransportMode::LocalOnly,
     })
     .await
     .unwrap();

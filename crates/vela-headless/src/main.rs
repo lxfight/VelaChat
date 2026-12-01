@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
-use vela_core::{CoreConfig, VelaCore};
+use vela_core::{CoreConfig, IrohConfig, IrohRelayConfig, TransportMode, VelaCore};
 use vela_protocol::BotConfig;
 
 #[derive(Debug, Deserialize)]
@@ -12,6 +12,10 @@ struct HeadlessConfig {
     data_dir: PathBuf,
     #[serde(default = "default_nickname")]
     nickname: String,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    join_tickets: Vec<String>,
     #[serde(default)]
     bots: Vec<HeadlessBotEntry>,
 }
@@ -39,16 +43,25 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg_path = std::env::args().nth(1);
-    let (core_cfg, bots) = if let Some(path) = cfg_path {
+    let (core_cfg, bots, join_tickets) = if let Some(path) = cfg_path {
         let raw = std::fs::read_to_string(&path)?;
         let parsed: HeadlessConfig = toml::from_str(&raw)?;
+        let relay_mode = match parsed.relay_url {
+            Some(url) if !url.trim().is_empty() => IrohRelayConfig::Custom(url),
+            _ => IrohRelayConfig::Default,
+        };
         (
             CoreConfig {
                 data_dir: parsed.data_dir,
                 default_nickname: parsed.nickname,
                 create_default_group: true,
+                transport: TransportMode::Iroh(IrohConfig {
+                    relay_mode,
+                    bind_port: 0,
+                }),
             },
             parsed.bots,
+            parsed.join_tickets,
         )
     } else {
         (
@@ -56,7 +69,9 @@ async fn main() -> Result<()> {
                 data_dir: default_data_dir(),
                 default_nickname: default_nickname(),
                 create_default_group: true,
+                transport: TransportMode::Iroh(IrohConfig::default()),
             },
+            Vec::new(),
             Vec::new(),
         )
     };
@@ -64,10 +79,13 @@ async fn main() -> Result<()> {
     let core = VelaCore::start(core_cfg).await?;
     tracing::info!(
         numeric_id = core.profile().numeric_id,
+        transport = core.transport_kind(),
+        node_id = ?core.node_id(),
         media_proxy = core.media_base_url(),
         "VelaChat headless daemon started"
     );
 
+    let mut bot_ids = Vec::new();
     for entry in bots {
         let num_id = core.resolve_numeric_id("user", &entry.id)?;
         let bot = BotConfig::new_astrbot_default(
@@ -77,7 +95,22 @@ async fn main() -> Result<()> {
             entry.ws_url,
             entry.access_token,
         );
-        core.upsert_bot(bot).await?;
+        let saved = core.upsert_bot(bot).await?;
+        bot_ids.push(saved.id);
+    }
+
+    for ticket in join_tickets {
+        match core.join_group_by_ticket(&ticket).await {
+            Ok(conv) => {
+                tracing::info!(group_id = %conv.id, title = %conv.title, "joined P2P group from ticket");
+                for bid in &bot_ids {
+                    let _ = core.add_bot_to_group(&conv.id, bid).await;
+                }
+            }
+            Err(err) => {
+                tracing::error!("failed to join group ticket: {err}");
+            }
+        }
     }
 
     tokio::signal::ctrl_c().await?;

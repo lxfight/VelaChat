@@ -2,12 +2,12 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent, SharedString, Window,
-    div, prelude::*, px, rgb,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent,
+    SharedString, Window, div, prelude::*, px, rgb,
 };
 use vela_protocol::{
     AppCommand, BotConfig, BotConnectionState, BotTriggerMode, ChatMessage, Conversation,
-    ConversationKind, GroupMember, MessageSegment, MessageStatus, ProtocolDirection,
+    ConversationKind, GroupMember, GroupMode, MessageSegment, MessageStatus, ProtocolDirection,
     ProtocolLogEntry, SenderKind, UiEvent, UserProfile,
 };
 
@@ -38,10 +38,12 @@ pub struct VelaApp {
 
     reply_target: Option<ChatMessage>,
     status_banner: Option<String>,
+    group_tickets: HashMap<String, String>,
 
-    // Chat composer & quick group creation inputs
+    // Chat composer & quick group creation / P2P ticket join inputs
     composer_input: Entity<TextInput>,
     new_group_input: Entity<TextInput>,
+    join_ticket_input: Entity<TextInput>,
 
     // Bot Hub form inputs
     bot_name_input: Entity<TextInput>,
@@ -66,6 +68,13 @@ impl VelaApp {
 
         let composer_input = cx.new(|cx| TextInput::new(cx, "输入消息，回车发送（支持 @Bot 与 Markdown 回复）..."));
         let new_group_input = cx.new(|cx| TextInput::new(cx, "新建本地群名称..."));
+        let join_ticket_input = cx.new(|cx| TextInput::new(cx, "粘贴 vela1:... 群口令加入"));
+        let mut group_tickets = HashMap::new();
+        for conv in &snapshot.conversations {
+            if let Some(t) = bridge.get_group_ticket(&conv.id) {
+                group_tickets.insert(conv.id.clone(), t);
+            }
+        }
         let bot_name_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "Bot 名称（如 AstrBot）");
             input.set_value("AstrBot", cx);
@@ -92,12 +101,19 @@ impl VelaApp {
         })
         .detach();
 
+        cx.subscribe(&join_ticket_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submit) {
+                this.join_group_from_input(cx);
+            }
+        })
+        .detach();
+
         // Spawn GPUI async receiver for backend UiEvents without blocking UI thread.
         let events_rx = bridge.events();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
-                    app.apply_ui_event(event);
+                    app.apply_ui_event(event, cx);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -122,8 +138,10 @@ impl VelaApp {
             protocol_logs: VecDeque::with_capacity(200),
             reply_target: None,
             status_banner: None,
+            group_tickets,
             composer_input,
             new_group_input,
+            join_ticket_input,
             bot_name_input,
             bot_ws_input,
             bot_token_input,
@@ -131,7 +149,7 @@ impl VelaApp {
         }
     }
 
-    fn apply_ui_event(&mut self, event: UiEvent) {
+    fn apply_ui_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
         match event {
             UiEvent::Initialized {
                 profile,
@@ -180,6 +198,12 @@ impl VelaApp {
             UiEvent::GroupMembersUpdated { group_id, members } => {
                 self.members_by_group.insert(group_id, members);
             }
+            UiEvent::GroupTicketGenerated { group_id, ticket } => {
+                self.group_tickets.insert(group_id, ticket.clone());
+                cx.write_to_clipboard(ClipboardItem::new_string(ticket));
+                self.status_banner = Some("群联机已开启！邀请口令已自动复制到剪贴板，发给好友粘贴即可加入".into());
+            }
+            UiEvent::MediaReady { .. } => {}
             UiEvent::BotStatusChanged { bot_id, state } => {
                 if let Some((_, st)) = self.bots.iter_mut().find(|(b, _)| b.id == bot_id) {
                     *st = state;
@@ -263,6 +287,18 @@ impl VelaApp {
             title,
             bot_ids: vec![],
         });
+        cx.notify();
+    }
+
+    fn join_group_from_input(&mut self, cx: &mut Context<Self>) {
+        let ticket = self.join_ticket_input.read(cx).value().trim().to_string();
+        if ticket.is_empty() {
+            return;
+        }
+        self.join_ticket_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.bridge.send(AppCommand::JoinGroupByTicket { ticket });
+        self.status_banner = Some("正在解析口令并连接 P2P 群聊...".into());
         cx.notify();
     }
 
@@ -381,10 +417,10 @@ impl VelaApp {
         for conv in &self.conversations {
             let is_selected = self.selected_conv_id.as_deref() == Some(conv.id.as_str());
             let conv_id = conv.id.clone();
-            let badge = if conv.kind == ConversationKind::Group {
-                "群"
-            } else {
-                "私"
+            let badge = match (conv.kind, conv.group_mode) {
+                (ConversationKind::Group, GroupMode::P2p) => "P2P",
+                (ConversationKind::Group, GroupMode::Local) => "本地",
+                (ConversationKind::Private, _) => "私聊",
             };
             let preview = if conv.last_message_preview.is_empty() {
                 "暂无消息".to_string()
@@ -524,9 +560,39 @@ impl VelaApp {
                                     )
                                     .child("+群"),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.join_ticket_input.clone())
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(0x0f766e))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                            this.join_group_from_input(cx);
+                                        }),
+                                    )
+                                    .child("加入"),
+                            ),
                     ),
             )
-            .child(div().flex_1().child(list_container))
+            .child(
+                div()
+                    .id("conv-list-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(list_container),
+            )
     }
 
     fn render_chat_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -795,7 +861,14 @@ impl VelaApp {
                     ),
             )
             // Message viewport
-            .child(div().flex_1().w_full().child(msg_list))
+            .child(
+                div()
+                    .id("chat-msg-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(msg_list),
+            )
             // Composer area
             .child(
                 div()
@@ -871,7 +944,7 @@ impl VelaApp {
             .flex()
             .child(main_chat)
             .when(self.show_right_drawer && conv.kind == ConversationKind::Group, |el| {
-                el.child(self.render_group_drawer(&conv_id, &members, cx))
+                el.child(self.render_group_drawer(&conv_id, conv.group_mode, &members, cx))
             })
             .into_any_element()
     }
@@ -981,9 +1054,18 @@ impl VelaApp {
     fn render_group_drawer(
         &self,
         group_id: &str,
+        group_mode: GroupMode,
         members: &[GroupMember],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let gid_p2p = group_id.to_string();
+        let gid_sync = group_id.to_string();
+        let existing_ticket = self.group_tickets.get(group_id).cloned();
+        let p2p_label = if group_mode == GroupMode::P2p {
+            "复制 P2P 邀请口令"
+        } else {
+            "开启 P2P 群联机"
+        };
         let mut member_list = div().flex().flex_col().gap(px(6.));
         for m in members {
             let is_bot = m.kind == SenderKind::Bot;
@@ -1073,7 +1155,7 @@ impl VelaApp {
         }
 
         div()
-            .w(px(224.))
+            .w(px(236.))
             .h_full()
             .bg(rgb(0x111827))
             .border_l_1()
@@ -1081,7 +1163,82 @@ impl VelaApp {
             .p(px(12.))
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(0x0f172a))
+                    .border_1()
+                    .border_color(rgb(0x1e293b))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0x94a3b8))
+                            .child(format!(
+                                "网络模式: {} ({})",
+                                if group_mode == GroupMode::P2p {
+                                    "P2P 联机群"
+                                } else {
+                                    "本地群"
+                                },
+                                self.bridge.transport_kind()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .py(px(6.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .bg(rgb(0x0f766e))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xffffff))
+                            .flex()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    if let Some(ticket) = existing_ticket.clone() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(ticket));
+                                        this.status_banner = Some("群邀请口令已复制到剪贴板".into());
+                                        cx.notify();
+                                    } else {
+                                        this.bridge.send(AppCommand::UpgradeGroupToP2p {
+                                            group_id: gid_p2p.clone(),
+                                        });
+                                    }
+                                }),
+                            )
+                            .child(p2p_label),
+                    )
+                    .when(group_mode == GroupMode::P2p, |el| {
+                        el.child(
+                            div()
+                                .py(px(4.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .bg(rgb(0x1e293b))
+                                .text_size(px(11.))
+                                .text_color(rgb(0x93c5fd))
+                                .flex()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                                        this.bridge.send(AppCommand::SyncGroupHistory {
+                                            group_id: gid_sync.clone(),
+                                        });
+                                    }),
+                                )
+                                .child("立即同步群历史"),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .text_size(px(12.))
@@ -1334,7 +1491,14 @@ impl VelaApp {
                             .pt(px(8.))
                             .text_size(px(11.))
                             .text_color(rgb(0x64748b))
-                            .child(format!("本机回环媒体代理：{}", self.bridge.media_base_url())),
+                            .child(format!(
+                                "本机媒体代理：{}  |  P2P 节点：{}",
+                                self.bridge.media_base_url(),
+                                self.bridge
+                                    .node_id()
+                                    .map(|id| id.chars().take(12).collect::<String>())
+                                    .unwrap_or_else(|| "local-only".into())
+                            )),
                     ),
             )
             // Right: Configured bots list
@@ -1420,7 +1584,13 @@ impl VelaApp {
                     .text_color(rgb(0xf8fafc))
                     .child("OneBot v11 原始协议调试台（最近 60 条）"),
             )
-            .child(list)
+            .child(
+                div()
+                    .id("proto-log-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
     }
 }
 
