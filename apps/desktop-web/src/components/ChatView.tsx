@@ -2,8 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   BellOff,
-  Download,
-  ExternalLink,
   Folder,
   Image as ImageIcon,
   Link2,
@@ -11,6 +9,7 @@ import {
   Pin,
   Plus,
   Search,
+  SendHorizontal,
   Smile,
   Users,
 } from 'lucide-react';
@@ -21,10 +20,16 @@ import {
   type MessageReaction,
   type MessageSegment,
   type UserProfile,
+  formatDateYMD,
   formatTimeHM,
   plainPreview,
 } from '../types';
-import type { EntityRegistry, ResolvedActor } from '../entities';
+import {
+  actorAccentColor,
+  formatDateDividerLabel,
+  type EntityRegistry,
+  type ResolvedActor,
+} from '../entities';
 import {
   dispatchCommand,
   exportConversationJson,
@@ -38,7 +43,7 @@ import {
   searchMessages,
 } from '../api';
 import { Avatar } from './Avatar';
-import { MarkdownView } from '../markdown';
+import { MessageBubble } from './MessageBubble';
 import type { ConfirmDialogState } from './ConfirmModal';
 
 const EMOJIS = [
@@ -66,6 +71,7 @@ export interface LightboxImageItem {
 interface ChatViewProps {
   profile: UserProfile;
   entities: EntityRegistry;
+  isDark: boolean;
   conversations: Conversation[];
   selectedConvId: string | null;
   onSelectConv: (id: string) => void;
@@ -116,6 +122,7 @@ function saveDrafts(drafts: Record<string, string>) {
 export function ChatView({
   profile,
   entities,
+  isDark,
   conversations,
   selectedConvId,
   onSelectConv,
@@ -140,7 +147,6 @@ export function ChatView({
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [memberSearch, setMemberSearch] = useState('');
   const [showEmoji, setShowEmoji] = useState(false);
-  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
   const [memberPopoverUserId, setMemberPopoverUserId] = useState<string | null>(null);
   const [editingCardVal, setEditingCardVal] = useState('');
   const [showCardEdit, setShowCardEdit] = useState(false);
@@ -150,7 +156,6 @@ export function ChatView({
   const [drafts, setDrafts] = useState<Record<string, string>>(() => loadSavedDrafts());
   const [composerText, setComposerText] = useState('');
   const [cursorPos, setCursorPos] = useState(0);
-  const [composerHeight, setComposerHeight] = useState(162);
   const [showScrollPill, setShowScrollPill] = useState(false);
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -254,7 +259,6 @@ export function ChatView({
       setMemberPopoverUserId(null);
       setShowCardEdit(false);
       setCtxMenu(null);
-      setReactionPickerMsgId(null);
       setUnreadBelowCount(0);
       setMemberSearch('');
       nearBottomRef.current = true;
@@ -272,7 +276,6 @@ export function ChatView({
       setMemberPopoverUserId(null);
       setShowCardEdit(false);
       setCtxMenu(null);
-      setReactionPickerMsgId(null);
     };
     window.addEventListener('click', closeAll);
     return () => window.removeEventListener('click', closeAll);
@@ -667,21 +670,13 @@ export function ChatView({
     }
   };
 
-  const handleComposerResizeStart = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startY = e.clientY;
-    const startH = composerHeight;
-    const onMove = (ev: MouseEvent) => {
-      const next = Math.max(132, Math.min(320, startH + (startY - ev.clientY)));
-      setComposerHeight(next);
-    };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  };
+  // Auto-grow single-line Telegram pill textarea up to 160px
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [composerText, selectedConvId]);
 
   const filteredConversations = useMemo(() => {
     const q = sidebarQuery.trim().toLowerCase();
@@ -1001,8 +996,8 @@ export function ChatView({
         </div>
       </section>
 
-      {/* Column 3: Main Chat Area */}
-      <main className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden" style={{ background: 'var(--v-canvas)' }}>
+      {/* Column 3: Main Chat Area (Telegram Ice-Blue Canvas + Floating Pill Composer) */}
+      <main className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden vela-chat-canvas">
         {!currentConv ? (
           <div className="flex-1 flex items-center justify-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
             选择或创建一个会话开始聊天
@@ -1012,50 +1007,65 @@ export function ChatView({
             {/* Top Header */}
             <header
               className="h-14 shrink-0 px-5 flex items-center justify-between gap-2"
-              style={{ background: 'var(--v-canvas)', borderBottom: '1px solid var(--v-border)' }}
+              style={{ background: 'var(--v-surface)', borderBottom: '1px solid var(--v-border)' }}
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <h1 className="text-[15px] font-semibold truncate">
-                  {resolvedCurrentConv?.title || currentConv.title}
-                </h1>
-                {isGroup ? (
-                  <>
-                    <span className="text-xs shrink-0" style={{ color: 'var(--v-text-muted)' }}>
-                      ({currentMembers.length})
-                    </span>
-                    <span
-                      className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
-                      style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-                    >
-                      {currentConv.group_mode === 'p2p' ? 'P2P 联机' : '本地群'}
-                    </span>
-                  </>
-                ) : (
-                  resolvedCurrentConv?.boundBot && (
-                    <>
-                      <span
-                        className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
-                        style={{
-                          background:
-                            resolvedCurrentConv.boundBotState?.state === 'connected'
-                              ? 'rgba(16,185,129,0.14)'
-                              : 'var(--v-input-bg)',
-                          color:
-                            resolvedCurrentConv.boundBotState?.state === 'connected'
-                              ? '#10b981'
-                              : 'var(--v-text-muted)',
-                        }}
-                      >
-                        {resolvedCurrentConv.boundBotState?.state === 'connected' ? 'BOT 在线' : 'BOT'}
-                      </span>
-                      {resolvedCurrentConv.description && (
-                        <span className="text-xs truncate" style={{ color: 'var(--v-text-muted)' }}>
-                          · {resolvedCurrentConv.description}
-                        </span>
-                      )}
-                    </>
-                  )
+              <div className="flex items-center gap-2.5 min-w-0">
+                {!isGroup && resolvedCurrentConv?.boundBot && (
+                  <Avatar
+                    blobHash={resolvedCurrentConv.avatarBlob}
+                    mediaBaseUrl={mediaBaseUrl}
+                    seed={currentConv.id}
+                    name={resolvedCurrentConv.title}
+                    size={34}
+                    dotColor={
+                      resolvedCurrentConv.boundBotState?.state === 'connected' ? '#10b981' : '#9ca3af'
+                    }
+                    dotBorderColor="var(--v-surface)"
+                  />
                 )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h1 className="text-[14.5px] font-semibold truncate">
+                      {resolvedCurrentConv?.title || currentConv.title}
+                    </h1>
+                    {isGroup ? (
+                      <>
+                        <span className="text-xs shrink-0" style={{ color: 'var(--v-text-muted)' }}>
+                          ({currentMembers.length})
+                        </span>
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                          style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                        >
+                          {currentConv.group_mode === 'p2p' ? 'P2P 联机' : '本地群'}
+                        </span>
+                      </>
+                    ) : (
+                      resolvedCurrentConv?.boundBot && (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                          style={{
+                            background:
+                              resolvedCurrentConv.boundBotState?.state === 'connected'
+                                ? 'rgba(16,185,129,0.14)'
+                                : 'var(--v-input-bg)',
+                            color:
+                              resolvedCurrentConv.boundBotState?.state === 'connected'
+                                ? '#10b981'
+                                : 'var(--v-text-muted)',
+                          }}
+                        >
+                          {resolvedCurrentConv.boundBotState?.state === 'connected' ? 'BOT 在线' : 'BOT'}
+                        </span>
+                      )
+                    )}
+                  </div>
+                  {!isGroup && resolvedCurrentConv?.description && (
+                    <div className="text-[11px] truncate" style={{ color: 'var(--v-text-muted)' }}>
+                      {resolvedCurrentConv.description}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
@@ -1093,666 +1103,416 @@ export function ChatView({
               </div>
             </header>
 
-            {/* Message Stream (STRICTLY ZERO HORIZONTAL SCROLL!) */}
+            {/* Message Stream (Telegram Style: Centered Reading Column + Sticky Date Pills + Grouped Bubbles) */}
             <div
               ref={streamRef}
               onScroll={handleStreamScroll}
-              className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden vela-scroll px-5 py-4 space-y-2.5"
+              className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden vela-scroll px-5 py-3"
             >
-              {currentMessages.length >= 40 && !noMoreOlderByConv[currentConv.id] && (
-                <div className="flex justify-center pb-1">
-                  <button
-                    type="button"
-                    disabled={loadingOlder}
-                    onClick={() => void handleLoadOlder()}
-                    className="px-3 py-1 rounded-full text-[11px] cursor-pointer hover:opacity-85 disabled:opacity-50"
-                    style={{ background: 'var(--v-surface)', color: 'var(--v-accent-text)', border: '1px solid var(--v-border-subtle)' }}
-                  >
-                    {loadingOlder ? '加载中...' : '加载更早消息'}
-                  </button>
-                </div>
-              )}
+              <div className="max-w-[840px] mx-auto w-full min-h-full flex flex-col justify-end pb-1">
+                {currentMessages.length >= 40 && !noMoreOlderByConv[currentConv.id] && (
+                  <div className="flex justify-center pb-2">
+                    <button
+                      type="button"
+                      disabled={loadingOlder}
+                      onClick={() => void handleLoadOlder()}
+                      className="px-3 py-1 rounded-full text-[11px] cursor-pointer hover:opacity-85 disabled:opacity-50 shadow-xs"
+                      style={{ background: 'var(--v-surface)', color: 'var(--v-accent-text)', border: '1px solid var(--v-border-subtle)' }}
+                    >
+                      {loadingOlder ? '加载中...' : '加载更早消息'}
+                    </button>
+                  </div>
+                )}
 
-              {currentMessages.length === 0 ? (
-                <div className="h-full flex items-center justify-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
-                  暂无消息。发一条消息，或敲 @ 提及群内成员与 OneBot 端点。
-                </div>
-              ) : (
-                currentMessages.map((m, idx) => {
-                  const prev = idx > 0 ? currentMessages[idx - 1] : null;
-                  const showTimeSep = !prev || m.timestamp - prev.timestamp > 5 * 60 * 1000;
-                  const grouped = Boolean(prev && !showTimeSep && prev.sender_id === m.sender_id);
-                  const isMe = m.sender_id === profile.id;
-                  const isStreaming = m.status === 'streaming';
-                  const isRecalled = m.status === 'recalled';
-                  const isFlash = highlightMsgId === m.id;
+                {currentMessages.length === 0 ? (
+                  <div className="flex-1 flex items-center justify-center py-16">
+                    <span
+                      className="px-4 py-1.5 rounded-full text-xs shadow-xs"
+                      style={{ background: 'var(--v-date-pill-bg)', color: 'var(--v-date-pill-text)' }}
+                    >
+                      暂无消息 · 发送第一条消息或敲 @ 提及成员与 Bot
+                    </span>
+                  </div>
+                ) : (
+                  currentMessages.map((m, idx) => {
+                    const prev = idx > 0 ? currentMessages[idx - 1] : null;
+                    const next = idx + 1 < currentMessages.length ? currentMessages[idx + 1] : null;
+                    const curDay = formatDateYMD(m.timestamp);
+                    const prevDay = prev ? formatDateYMD(prev.timestamp) : null;
+                    const nextDay = next ? formatDateYMD(next.timestamp) : null;
+                    const showDatePill = curDay !== prevDay;
 
-                  const rxns = reactionsByMsg[m.id] || [];
-                  const rxnCounts = new Map<string, number>();
-                  for (const r of rxns) rxnCounts.set(r.emoji, (rxnCounts.get(r.emoji) || 0) + 1);
+                    const isFirstInGroup =
+                      !prev ||
+                      showDatePill ||
+                      prev.sender_id !== m.sender_id ||
+                      m.timestamp - prev.timestamp > 5 * 60 * 1000;
+                    const isLastInGroup =
+                      !next ||
+                      nextDay !== curDay ||
+                      next.sender_id !== m.sender_id ||
+                      next.timestamp - m.timestamp > 5 * 60 * 1000;
 
-                  const replySeg = m.segments.find((s): s is Extract<MessageSegment, { type: 'reply' }> => s.type === 'reply');
-                  const replyRef = replySeg
-                    ? currentMessages.find((x) => x.id === replySeg.message_id)
-                    : null;
-                  const imageSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'image' }> => s.type === 'image');
-                  const fileSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'file' }> => s.type === 'file');
-                  const forwardSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'forward' }> => s.type === 'forward');
-                  const textSource = m.segments
-                    .map((s) => {
-                      if (s.type === 'text') return s.text;
-                      if (s.type === 'at') return s.is_all ? '**@全体成员** ' : `**@${s.display || s.target_id}** `;
-                      if (s.type === 'face') return `[表情:${s.id}]`;
-                      if (s.type === 'poke') return '[戳一戳]';
-                      return '';
-                    })
-                    .join('');
+                    const isMe = m.sender_id === profile.id;
+                    const sender = entities.resolveMessageSender(m);
+                    const canInspectSender = Boolean(isGroup && currentMembers.some((gm) => gm.id === m.sender_id));
+                    const replySeg = m.segments.find((s): s is Extract<MessageSegment, { type: 'reply' }> => s.type === 'reply');
+                    const replyRef = replySeg
+                      ? currentMessages.find((x) => x.id === replySeg.message_id) || null
+                      : null;
+                    const replyRefSender = replyRef ? entities.resolveMessageSender(replyRef) : null;
 
-                  const sender = entities.resolveMessageSender(m);
-                  const canInspectSender = Boolean(isGroup && currentMembers.some((gm) => gm.id === m.sender_id));
-                  const replyRefSender = replyRef ? entities.resolveMessageSender(replyRef) : null;
-
-                  return (
-                    <React.Fragment key={m.id}>
-                      {showTimeSep && (
-                        <div className="flex justify-center py-1">
-                          <span className="px-2.5 py-0.5 rounded-full text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
-                            {formatTimeHM(m.timestamp)}
-                          </span>
-                        </div>
-                      )}
-
-                      <div
-                        id={`chat-msg-${m.id}`}
-                        className={`msg-row w-full min-w-0 flex items-start gap-2.5 ${isMe ? 'flex-row-reverse' : ''} ${
-                          isFlash ? 'msg-jump-flash' : ''
-                        }`}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setCtxMenu({ kind: 'msg', convId: currentConv.id, msg: m, x: e.clientX, y: e.clientY });
-                        }}
-                      >
-                        {grouped ? (
-                          <div className="w-9 shrink-0" />
-                        ) : (
-                          <Avatar
-                            blobHash={sender.avatarBlob}
-                            mediaBaseUrl={mediaBaseUrl}
-                            seed={sender.id}
-                            name={sender.displayName}
-                            size={36}
-                            onClick={
-                              canInspectSender
-                                ? (e) => {
-                                    e.stopPropagation();
-                                    openMemberCard(sender);
-                                  }
-                                : undefined
-                            }
-                            title={canInspectSender ? `查看 ${sender.displayName} 名片与操作` : undefined}
-                          />
+                    return (
+                      <React.Fragment key={m.id}>
+                        {showDatePill && (
+                          <div className="sticky top-1 z-10 flex justify-center py-2 pointer-events-none">
+                            <span
+                              className="px-3 py-0.5 rounded-full text-[11px] font-medium backdrop-blur-[2px] shadow-xs"
+                              style={{ background: 'var(--v-date-pill-bg)', color: 'var(--v-date-pill-text)' }}
+                            >
+                              {formatDateDividerLabel(m.timestamp)}
+                            </span>
+                          </div>
                         )}
 
-                        <div className={`flex-1 min-w-0 max-w-[78%] flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
-                          {!isMe && isGroup && !grouped && (
-                            <div className="flex items-center gap-1.5 mb-1 max-w-full">
-                              <span
-                                onClick={
-                                  canInspectSender
-                                    ? (e) => {
-                                        e.stopPropagation();
-                                        openMemberCard(sender);
-                                      }
-                                    : undefined
-                                }
-                                className={`text-[11.5px] truncate ${canInspectSender ? 'cursor-pointer hover:underline' : ''}`}
-                                style={{ color: 'var(--v-text-sec)' }}
-                              >
-                                {sender.displayName}
-                              </span>
-                              {sender.kind === 'bot' && (
-                                <span
-                                  className="px-1.5 rounded text-[9.5px] font-medium shrink-0"
-                                  style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-                                >
-                                  BOT
-                                </span>
-                              )}
-                              {isStreaming && (
-                                <span className="text-[10px] shrink-0" style={{ color: 'var(--v-accent-text)' }}>
-                                  流式生成中...
-                                </span>
-                              )}
-                            </div>
-                          )}
-
-                          <div className={`w-full min-w-0 flex items-center gap-1.5 ${isMe ? 'flex-row-reverse' : ''}`}>
-                            <div
-                              className="vela-bubble px-3.5 py-2.5 text-[13.5px] leading-relaxed select-text"
-                              style={{
-                                background: isRecalled
-                                  ? 'var(--v-surface-hover)'
-                                  : isMe
-                                  ? 'var(--v-bubble-self)'
-                                  : 'var(--v-bubble-peer)',
-                                color: isRecalled
-                                  ? 'var(--v-text-muted)'
-                                  : isMe
-                                  ? 'var(--v-bubble-self-text)'
-                                  : 'var(--v-text)',
-                                borderRadius: isMe ? '12px 4px 12px 12px' : '4px 12px 12px 12px',
-                                boxShadow: isMe ? 'none' : 'var(--v-bubble-shadow)',
-                              }}
-                            >
-                              {isRecalled ? (
-                                <span className="text-xs italic">消息已撤回</span>
-                              ) : (
-                                <>
-                                  {replySeg && (
-                                    <div
-                                      onClick={() => {
-                                        if (replyRef) onJumpToMessageInConv(currentConv.id, replyRef.id);
-                                      }}
-                                      className={`mb-1.5 px-2.5 py-1 rounded text-[11.5px] border-l-2 break-words ${
-                                        replyRef ? 'cursor-pointer hover:opacity-80' : ''
-                                      }`}
-                                      style={{
-                                        background: isMe ? 'rgba(255,255,255,0.16)' : 'var(--v-canvas)',
-                                        borderColor: isMe ? '#ffffff' : 'var(--v-accent)',
-                                        color: isMe ? 'rgba(255,255,255,0.92)' : 'var(--v-text-sec)',
-                                      }}
-                                      title={replyRef ? '点击定位到被引用消息' : undefined}
-                                    >
-                                      {replyRef && replyRefSender
-                                        ? `${replyRefSender.displayName}: ${plainPreview(replyRef.segments).slice(0, 60)}`
-                                        : '引用消息'}
-                                    </div>
-                                  )}
-
-                                  {(textSource || isStreaming) && (
-                                    <MarkdownView
-                                      source={textSource}
-                                      onAccent={isMe}
-                                      streaming={isStreaming}
-                                      onCopyToast={(msg) => onToast(msg, 'success')}
-                                    />
-                                  )}
-
-                                  {imageSegs.map((imgSeg, si) => {
-                                    const url = imgSeg.blob_hash
-                                      ? `${mediaBaseUrl}/media/${imgSeg.blob_hash}`
-                                      : imgSeg.url || '';
-                                    if (!url) return null;
-                                    const title = imgSeg.filename || `图片_${m.numeric_id}`;
-                                    const galleryIdx = Math.max(
-                                      0,
-                                      conversationImages.findIndex((it) => it.url === url)
-                                    );
-                                    return (
-                                      <img
-                                        key={si}
-                                        src={url}
-                                        alt={title}
-                                        onClick={() =>
-                                          onOpenLightbox(
-                                            conversationImages.length > 0
-                                              ? conversationImages
-                                              : [{ title, url, blobHash: imgSeg.blob_hash }],
-                                            galleryIdx
-                                          )
-                                        }
-                                        className="mt-1.5 max-w-full max-h-[260px] rounded-lg cursor-zoom-in block object-contain"
-                                      />
-                                    );
-                                  })}
-
-                                  {fileSegs.map((fSeg, fi) => (
-                                    <div
-                                      key={fi}
-                                      className="mt-1.5 px-3 py-2 rounded-lg flex items-center justify-between gap-2.5 text-xs"
-                                      style={{ background: isMe ? 'rgba(255,255,255,0.16)' : 'var(--v-canvas)' }}
-                                    >
-                                      <div
-                                        onClick={() => void handleOpenBlob(fSeg.blob_hash, fSeg.filename)}
-                                        className="min-w-0 flex-1 cursor-pointer hover:underline truncate"
-                                        title="点击使用系统默认程序打开"
-                                      >
-                                        📄 {fSeg.filename}{' '}
-                                        <span className="opacity-75">({(fSeg.size / 1024).toFixed(1)} KB)</span>
-                                      </div>
-                                      <div className="flex items-center gap-1 shrink-0">
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleOpenBlob(fSeg.blob_hash, fSeg.filename)}
-                                          title="打开文件"
-                                          className="p-1 rounded hover:bg-black/10 cursor-pointer"
-                                        >
-                                          <ExternalLink size={12} />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleSaveBlob(fSeg.blob_hash, fSeg.filename)}
-                                          title="另存为"
-                                          className="p-1 rounded hover:bg-black/10 cursor-pointer"
-                                        >
-                                          <Download size={12} />
-                                        </button>
-                                      </div>
-                                    </div>
-                                  ))}
-
-                                  {forwardSegs.map((fwSeg, fi) => (
-                                    <div
-                                      key={fi}
-                                      className="mt-1.5 p-2.5 rounded-lg text-xs space-y-1"
-                                      style={{ background: isMe ? 'rgba(255,255,255,0.16)' : 'var(--v-canvas)' }}
-                                    >
-                                      <div className="font-semibold">合并转发 ({fwSeg.nodes.length} 条)</div>
-                                      {fwSeg.nodes.slice(0, 4).map((n, ni) => (
-                                        <div key={ni} className="truncate opacity-85">
-                                          {n.sender_name}: {plainPreview(n.content)}
-                                        </div>
-                                      ))}
-                                    </div>
-                                  ))}
-                                </>
-                              )}
-                            </div>
-
-                            {!isRecalled && !isStreaming && (
-                              <div className="relative shrink-0">
-                                <div
-                                  className="msg-hover-pill flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg shadow-xs"
-                                  style={{ background: 'var(--v-surface)', border: '1px solid var(--v-border)' }}
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setReactionPickerMsgId((cur) => (cur === m.id ? null : m.id));
-                                    }}
-                                    title="添加表情回应"
-                                    className="px-1 py-0.5 text-[11px] cursor-pointer hover:opacity-80"
-                                  >
-                                    👍
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setReplyTarget(m);
-                                      composerRef.current?.focus();
-                                    }}
-                                    className="px-1 py-0.5 text-[11px] cursor-pointer hover:opacity-80"
-                                    style={{ color: 'var(--v-text-sec)' }}
-                                  >
-                                    回复
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setCtxMenu({ kind: 'msg', convId: currentConv.id, msg: m, x: e.clientX, y: e.clientY });
-                                    }}
-                                    className="px-1 py-0.5 text-[11px] cursor-pointer hover:opacity-80"
-                                    style={{ color: 'var(--v-text-sec)' }}
-                                  >
-                                    ⋯
-                                  </button>
-                                </div>
-
-                                {reactionPickerMsgId === m.id && (
-                                  <div
-                                    onClick={(e) => e.stopPropagation()}
-                                    className={`absolute bottom-7 ${isMe ? 'right-0' : 'left-0'} z-30 flex items-center gap-1 px-2 py-1 rounded-full shadow-xl`}
-                                    style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
-                                  >
-                                    {QUICK_REACTIONS.map((em) => (
-                                      <button
-                                        key={em}
-                                        type="button"
-                                        onClick={() => {
-                                          void dispatchCommand({
-                                            ToggleReaction: { conversation_id: currentConv.id, message_id: m.id, emoji: em },
-                                          }).catch((err) => onToast(`回应失败: ${String(err)}`, 'error'));
-                                          setReactionPickerMsgId(null);
-                                        }}
-                                        className="w-6 h-6 rounded-full hover:bg-black/10 flex items-center justify-center text-sm cursor-pointer transition hover:scale-110"
-                                      >
-                                        {em}
-                                      </button>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-
-                          {rxnCounts.size > 0 && (
-                            <div className={`flex flex-wrap gap-1 mt-1 ${isMe ? 'justify-end' : ''}`}>
-                              {Array.from(rxnCounts.entries()).map(([em, cnt]) => (
-                                <button
-                                  key={em}
-                                  type="button"
-                                  onClick={() =>
-                                    void dispatchCommand({
-                                      ToggleReaction: { conversation_id: currentConv.id, message_id: m.id, emoji: em },
-                                    }).catch((err) => onToast(`回应失败: ${String(err)}`, 'error'))
-                                  }
-                                  className="px-1.5 py-0.5 rounded-full text-[10.5px] cursor-pointer"
-                                  style={{
-                                    background: 'var(--v-surface)',
-                                    border: '1px solid var(--v-border)',
-                                    color: 'var(--v-text-sec)',
-                                  }}
-                                >
-                                  {em} {cnt}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </React.Fragment>
-                  );
-                })
-              )}
+                        <MessageBubble
+                          message={m}
+                          sender={sender}
+                          isMe={isMe}
+                          isGroup={isGroup}
+                          isFirstInGroup={isFirstInGroup}
+                          isLastInGroup={isLastInGroup}
+                          isDark={isDark}
+                          isHighlighted={highlightMsgId === m.id}
+                          canInspectSender={canInspectSender}
+                          currentUserId={profile.id}
+                          replyRef={replyRef}
+                          replyRefSender={replyRefSender}
+                          reactions={reactionsByMsg[m.id] || []}
+                          mediaBaseUrl={mediaBaseUrl}
+                          conversationImages={conversationImages}
+                          onInspectSender={openMemberCard}
+                          onReply={(msg) => {
+                            setReplyTarget(msg);
+                            composerRef.current?.focus();
+                          }}
+                          onToggleReaction={(mid, em) =>
+                            void dispatchCommand({
+                              ToggleReaction: { conversation_id: currentConv.id, message_id: mid, emoji: em },
+                            }).catch((err) => onToast(`回应失败: ${String(err)}`, 'error'))
+                          }
+                          onOpenContextMenu={(msg, x, y) =>
+                            setCtxMenu({ kind: 'msg', convId: currentConv.id, msg, x, y })
+                          }
+                          onJumpToMessage={(mid) => onJumpToMessageInConv(currentConv.id, mid)}
+                          onOpenLightbox={onOpenLightbox}
+                          onOpenBlob={(h, fn) => void handleOpenBlob(h, fn)}
+                          onSaveBlob={(h, fn) => void handleSaveBlob(h, fn)}
+                          onCopyToast={(msg) => onToast(msg, 'success')}
+                        />
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </div>
             </div>
 
-            {/* Scroll-to-bottom pill with unread counter */}
+            {/* Scroll-to-bottom floating pill */}
             {showScrollPill && (
               <button
                 type="button"
                 onClick={scrollToBottom}
-                className="absolute right-5 z-20 px-3 py-1.5 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer"
-                style={{ background: 'var(--v-accent)', bottom: composerHeight + 16 }}
+                className="absolute right-6 bottom-[76px] z-20 px-3 py-1.5 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer transition hover:opacity-95"
+                style={{ background: 'var(--v-accent)' }}
               >
-                {unreadBelowCount > 0 ? `↓ ${unreadBelowCount} 条新消息` : '↓ 回到最新消息'}
+                {unreadBelowCount > 0 ? `↓ ${unreadBelowCount} 条新消息` : '↓ 回到最新'}
               </button>
             )}
 
-            {/* Resizable Top Drag Handle */}
-            <div
-              onMouseDown={handleComposerResizeStart}
-              title="上下拖拽调整输入框高度"
-              className="h-1.5 shrink-0 cursor-ns-resize transition hover:bg-[#0099ff]/30"
-              style={{ borderTop: '1px solid var(--v-border)' }}
-            />
-
-            {/* Classic QQ Multiline Composer (Pure @ & / Symbol Popovers) */}
-            <footer
-              className="relative shrink-0 flex flex-col px-4 pt-1 pb-3"
-              style={{
-                background: 'var(--v-canvas)',
-                height: composerHeight,
-              }}
-            >
-              {/* @Mention Searchable Popover */}
-              {mentionMatches.length > 0 && (
-                <div
-                  className="absolute left-4 w-64 rounded-xl py-1.5 shadow-2xl z-30"
-                  style={{
-                    bottom: composerHeight + 6,
-                    background: 'var(--v-modal-bg)',
-                    border: '1px solid var(--v-border)',
-                  }}
-                >
-                  <div className="px-3 py-1 flex items-center justify-between text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
-                    <span>提及成员或 Bot</span>
-                    <span>↑↓ Enter</span>
-                  </div>
-                  <div className="max-h-52 overflow-y-auto vela-scroll">
-                    {mentionMatches.map((cand, idx) => (
-                      <button
-                        key={cand.id}
-                        type="button"
-                        onClick={() => completeMention(cand.display)}
-                        className="w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 cursor-pointer"
-                        style={{
-                          background: idx === mentionIdx % mentionMatches.length ? 'var(--v-surface-active)' : 'transparent',
-                        }}
-                      >
-                        {cand.kind === 'all' ? (
-                          <>
-                            <span
-                              className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0"
-                              style={{ background: '#f59e0b' }}
-                            >
-                              @
-                            </span>
-                            <span className="font-medium truncate">全体成员</span>
-                            <span className="ml-auto text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
-                              ALL
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <Avatar
-                              blobHash={cand.actor.avatarBlob}
-                              mediaBaseUrl={mediaBaseUrl}
-                              seed={cand.actor.id}
-                              name={cand.display}
-                              size={20}
-                            />
-                            <span className="truncate">{cand.display}</span>
-                            {cand.actor.kind === 'bot' ? (
-                              <span
-                                className="ml-auto px-1 rounded text-[9px] shrink-0"
-                                style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-                              >
-                                BOT
-                              </span>
-                            ) : (
-                              <span className="ml-auto text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
-                                成员
-                              </span>
-                            )}
-                          </>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* / Slash Command Popover */}
-              {slashMatches.length > 0 && (
-                <div
-                  className="absolute left-4 w-64 rounded-xl py-1.5 shadow-2xl z-30"
-                  style={{
-                    bottom: composerHeight + 6,
-                    background: 'var(--v-modal-bg)',
-                    border: '1px solid var(--v-border)',
-                  }}
-                >
-                  <div className="px-3 py-1 text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
-                    快捷斜杠指令 (Tab 补全)
-                  </div>
-                  {slashMatches.map((c, idx) => (
-                    <button
-                      key={c.cmd}
-                      type="button"
-                      onClick={() => completeSlash(c.cmd)}
-                      className="w-full px-3 py-1.5 text-left text-xs flex items-center justify-between cursor-pointer"
-                      style={{
-                        background: idx === slashIdx % slashMatches.length ? 'var(--v-surface-active)' : 'transparent',
-                      }}
-                    >
-                      <span className="font-mono font-medium" style={{ color: 'var(--v-accent-text)' }}>
-                        {c.cmd}
-                      </span>
-                      <span className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
-                        {c.desc}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Emoji Picker */}
-              {showEmoji && (
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute left-4 w-64 p-2.5 rounded-xl shadow-2xl z-30"
-                  style={{
-                    bottom: composerHeight + 6,
-                    background: 'var(--v-modal-bg)',
-                    border: '1px solid var(--v-border)',
-                  }}
-                >
-                  <div className="text-[11px] mb-1.5 px-1" style={{ color: 'var(--v-text-muted)' }}>
-                    常用表情
-                  </div>
-                  <div className="grid grid-cols-7 gap-1 text-lg">
-                    {EMOJIS.map((em) => (
-                      <button
-                        key={em}
-                        type="button"
-                        onClick={() => {
-                          insertAtCursor(em);
-                          setShowEmoji(false);
-                        }}
-                        className="w-8 h-8 rounded-lg hover:bg-black/5 flex items-center justify-center cursor-pointer"
-                      >
-                        {em}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Reply Preview */}
-              {replyTarget && (
-                <div
-                  className="mb-1.5 px-2.5 py-1 rounded-md flex items-center justify-between text-xs shrink-0"
-                  style={{
-                    background: 'var(--v-surface)',
-                    border: '1px solid var(--v-border-subtle)',
-                    color: 'var(--v-text-sec)',
-                  }}
-                >
-                  <span className="truncate">
-                    回复 {entities.resolveMessageSender(replyTarget).displayName}: {plainPreview(replyTarget.segments)}
-                  </span>
-                  <button type="button" onClick={() => setReplyTarget(null)} className="ml-2 cursor-pointer hover:text-red-500">
-                    ✕
-                  </button>
-                </div>
-              )}
-
-              {/* Pending Attachments with Real Image Thumbnails */}
-              {pendingAtts.length > 0 && (
-                <div className="mb-1.5 flex items-center gap-2 flex-wrap shrink-0 max-h-16 overflow-y-auto vela-scroll">
-                  {pendingAtts.map((a, i) => (
-                    <div
-                      key={`${a.blob_hash}-${i}`}
-                      className="pr-2 pl-1.5 py-1 rounded-lg flex items-center gap-2 text-xs"
-                      style={{ background: 'var(--v-surface)', border: '1px solid var(--v-border)' }}
-                    >
-                      {a.is_image ? (
-                        <img
-                          src={`${mediaBaseUrl}/media/${a.blob_hash}`}
-                          alt={a.filename}
-                          className="w-8 h-8 rounded object-cover shrink-0 bg-black/5"
-                        />
-                      ) : (
-                        <span className="pl-1">📄</span>
-                      )}
-                      <span className="max-w-[140px] truncate">{a.filename}</span>
-                      <button
-                        type="button"
-                        onClick={() => setPendingAtts((prev) => prev.filter((_, idx) => idx !== i))}
-                        className="cursor-pointer hover:text-red-500"
-                      >
-                        ✕
-                      </button>
+            {/* Telegram Compact Floating Pill Auto-Grow Composer */}
+            <footer className="shrink-0 px-4 pt-1 pb-3">
+              <div className="max-w-[840px] mx-auto w-full relative flex items-end gap-2">
+                {/* @Mention Searchable Popover */}
+                {mentionMatches.length > 0 && (
+                  <div
+                    className="absolute left-0 bottom-full mb-2 w-64 rounded-2xl py-1.5 shadow-2xl z-30"
+                    style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
+                  >
+                    <div className="px-3 py-1 flex items-center justify-between text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
+                      <span>提及成员或 Bot</span>
+                      <span>↑↓ Enter</span>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <div className="max-h-52 overflow-y-auto vela-scroll">
+                      {mentionMatches.map((cand, idx) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onClick={() => completeMention(cand.display)}
+                          className="w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 cursor-pointer"
+                          style={{
+                            background: idx === mentionIdx % mentionMatches.length ? 'var(--v-surface-active)' : 'transparent',
+                          }}
+                        >
+                          {cand.kind === 'all' ? (
+                            <>
+                              <span
+                                className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0"
+                                style={{ background: '#f59e0b' }}
+                              >
+                                @
+                              </span>
+                              <span className="font-medium truncate">全体成员</span>
+                              <span className="ml-auto text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
+                                ALL
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <Avatar
+                                blobHash={cand.actor.avatarBlob}
+                                mediaBaseUrl={mediaBaseUrl}
+                                seed={cand.actor.id}
+                                name={cand.display}
+                                size={20}
+                              />
+                              <span className="truncate">{cand.display}</span>
+                              {cand.actor.kind === 'bot' ? (
+                                <span
+                                  className="ml-auto px-1 rounded text-[9px] shrink-0"
+                                  style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                                >
+                                  BOT
+                                </span>
+                              ) : (
+                                <span className="ml-auto text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
+                                  成员
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-              {/* Minimal Toolbar */}
-              <div className="h-8 shrink-0 flex items-center justify-between">
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setShowEmoji((v) => !v);
-                    }}
-                    title="表情"
-                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5"
-                    style={{ color: 'var(--v-text-sec)' }}
+                {/* / Slash Command Popover */}
+                {slashMatches.length > 0 && (
+                  <div
+                    className="absolute left-0 bottom-full mb-2 w-64 rounded-2xl py-1.5 shadow-2xl z-30"
+                    style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
                   >
-                    <Smile size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handlePickFiles(true)}
-                    title="发送图片（支持 Ctrl+V 贴图）"
-                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5"
-                    style={{ color: 'var(--v-text-sec)' }}
+                    <div className="px-3 py-1 text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
+                      快捷斜杠指令 (Tab 补全)
+                    </div>
+                    {slashMatches.map((c, idx) => (
+                      <button
+                        key={c.cmd}
+                        type="button"
+                        onClick={() => completeSlash(c.cmd)}
+                        className="w-full px-3 py-1.5 text-left text-xs flex items-center justify-between cursor-pointer"
+                        style={{
+                          background: idx === slashIdx % slashMatches.length ? 'var(--v-surface-active)' : 'transparent',
+                        }}
+                      >
+                        <span className="font-mono font-medium" style={{ color: 'var(--v-accent-text)' }}>
+                          {c.cmd}
+                        </span>
+                        <span className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                          {c.desc}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Emoji Picker Popover */}
+                {showEmoji && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute left-0 bottom-full mb-2 w-64 p-2.5 rounded-2xl shadow-2xl z-30"
+                    style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
                   >
-                    <ImageIcon size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handlePickFiles(false)}
-                    title="发送文件"
-                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5"
-                    style={{ color: 'var(--v-text-sec)' }}
-                  >
-                    <Folder size={16} />
-                  </button>
-                  {isGroup && (
+                    <div className="text-[11px] mb-1.5 px-1" style={{ color: 'var(--v-text-muted)' }}>
+                      常用表情
+                    </div>
+                    <div className="grid grid-cols-7 gap-1 text-lg">
+                      {EMOJIS.map((em) => (
+                        <button
+                          key={em}
+                          type="button"
+                          onClick={() => {
+                            insertAtCursor(em);
+                            setShowEmoji(false);
+                          }}
+                          className="w-8 h-8 rounded-lg hover:bg-black/5 flex items-center justify-center cursor-pointer"
+                        >
+                          {em}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Main Floating Pill Container */}
+                <div
+                  className="flex-1 min-w-0 rounded-[22px] shadow-md transition-shadow focus-within:shadow-lg overflow-hidden"
+                  style={{
+                    background: 'var(--v-pill-bg)',
+                    border: '1px solid var(--v-border)',
+                  }}
+                >
+                  {/* Integrated Reply Preview Banner */}
+                  {replyTarget && (() => {
+                    const rtSender = entities.resolveMessageSender(replyTarget);
+                    const rtColor = actorAccentColor(rtSender.id, isDark);
+                    return (
+                      <div
+                        className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
+                        style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
+                      >
+                        <div
+                          className="min-w-0 flex-1 pl-2.5 border-l-[2.5px]"
+                          style={{ borderColor: rtColor }}
+                        >
+                          <div className="font-semibold text-[11.5px] truncate" style={{ color: rtColor }}>
+                            回复 {rtSender.displayName}
+                          </div>
+                          <div className="text-[11.5px] truncate" style={{ color: 'var(--v-text-sec)' }}>
+                            {plainPreview(replyTarget.segments)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setReplyTarget(null)}
+                          className="w-6 h-6 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 shrink-0"
+                          style={{ color: 'var(--v-text-muted)' }}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Integrated Pending Attachments Strip */}
+                  {pendingAtts.length > 0 && (
+                    <div
+                      className="px-3 py-2 flex items-center gap-2 flex-wrap max-h-24 overflow-y-auto vela-scroll"
+                      style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
+                    >
+                      {pendingAtts.map((a, i) => (
+                        <div
+                          key={`${a.blob_hash}-${i}`}
+                          className="pr-2 pl-1.5 py-1 rounded-xl flex items-center gap-2 text-xs"
+                          style={{ background: 'var(--v-input-bg)' }}
+                        >
+                          {a.is_image ? (
+                            <img
+                              src={`${mediaBaseUrl}/media/${a.blob_hash}`}
+                              alt={a.filename}
+                              className="w-8 h-8 rounded-lg object-cover shrink-0 bg-black/5"
+                            />
+                          ) : (
+                            <span className="pl-1">📄</span>
+                          )}
+                          <span className="max-w-[140px] truncate">{a.filename}</span>
+                          <button
+                            type="button"
+                            onClick={() => setPendingAtts((prev) => prev.filter((_, idx) => idx !== i))}
+                            className="cursor-pointer hover:text-red-500"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Compact Single-Line Auto-Grow Input Row */}
+                  <div className="flex items-end gap-0.5 px-2 py-1.5">
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        insertAtCursor('@');
+                        setShowEmoji((v) => !v);
                       }}
-                      title="提及成员或 Bot"
-                      className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5 text-sm font-medium"
+                      title="表情"
+                      className="w-8 h-8 shrink-0 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 transition"
                       style={{ color: 'var(--v-text-sec)' }}
                     >
-                      @
+                      <Smile size={18} />
                     </button>
-                  )}
+
+                    <textarea
+                      ref={composerRef}
+                      rows={1}
+                      value={composerText}
+                      onChange={(e) => {
+                        setComposerText(e.target.value);
+                        setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                        setMentionIdx(0);
+                        setSlashIdx(0);
+                      }}
+                      onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? composerText.length)}
+                      onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? composerText.length)}
+                      onKeyDown={handleComposerKeyDown}
+                      onPaste={handlePaste}
+                      placeholder={
+                        isGroup
+                          ? '发消息 · @提及 · /指令 · Ctrl+V 贴图 (Shift+Enter 换行)'
+                          : '发消息 · /指令 · Ctrl+V 贴图 (Shift+Enter 换行)'
+                      }
+                      className="flex-1 min-w-0 min-h-[32px] max-h-[160px] resize-none bg-transparent outline-none text-[13.5px] leading-[1.45] py-1.5 px-1.5 vela-scroll select-text"
+                      style={{ color: 'var(--v-text)' }}
+                    />
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {isGroup && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            insertAtCursor('@');
+                          }}
+                          title="提及成员或 Bot"
+                          className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 text-[15px] font-medium transition"
+                          style={{ color: 'var(--v-text-sec)' }}
+                        >
+                          @
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handlePickFiles(true)}
+                        title="发送图片（支持 Ctrl+V 贴图与拖拽）"
+                        className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 transition"
+                        style={{ color: 'var(--v-text-sec)' }}
+                      >
+                        <ImageIcon size={17} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handlePickFiles(false)}
+                        title="发送文件"
+                        className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 transition"
+                        style={{ color: 'var(--v-text-sec)' }}
+                      >
+                        <Folder size={17} />
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <span className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
-                  @ 提及 · / 指令 · Ctrl+V 贴图 · Shift+Enter 换行
-                </span>
-              </div>
 
-              <textarea
-                ref={composerRef}
-                value={composerText}
-                onChange={(e) => {
-                  setComposerText(e.target.value);
-                  setCursorPos(e.target.selectionStart ?? e.target.value.length);
-                  setMentionIdx(0);
-                  setSlashIdx(0);
-                }}
-                onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? composerText.length)}
-                onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? composerText.length)}
-                onKeyDown={handleComposerKeyDown}
-                onPaste={handlePaste}
-                placeholder="输入消息，支持 Markdown、@提及与流式回复（Enter 发送，Shift+Enter 换行）..."
-                className="flex-1 min-h-[42px] w-full resize-none bg-transparent outline-none text-[13.5px] leading-relaxed py-1 vela-scroll select-text"
-                style={{ color: 'var(--v-text)' }}
-              />
-
-              <div className="flex items-center justify-end shrink-0">
+                {/* Telegram Floating Circular Send Button */}
                 <button
                   type="button"
                   onClick={() => void handleSend()}
-                  className="px-5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer transition"
-                  style={{
-                    background: 'var(--v-accent)',
-                    opacity: composerText.trim() || pendingAtts.length > 0 ? 1 : 0.45,
-                  }}
+                  disabled={!composerText.trim() && pendingAtts.length === 0}
+                  title="发送消息 (Enter)"
+                  className="w-[44px] h-[44px] rounded-full shrink-0 flex items-center justify-center text-white shadow-md cursor-pointer transition hover:opacity-95 active:scale-95 disabled:opacity-40 disabled:cursor-default"
+                  style={{ background: 'var(--v-accent)' }}
                 >
-                  发送
+                  <SendHorizontal size={18} className="translate-x-[1px]" />
                 </button>
               </div>
             </footer>
@@ -2182,204 +1942,243 @@ export function ChatView({
         </div>
       )}
 
-      {/* Right-Click Context Menu (Conversations & Messages) */}
+      {/* Right-Click Context Menu (Conversations & Telegram-style Message Reaction Pill + Menu) */}
       {ctxMenu && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-44 rounded-xl py-1.5 shadow-2xl text-xs"
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-50 flex flex-col items-start"
           style={{
-            left: Math.min(ctxMenu.x, window.innerWidth - 190),
-            top: Math.min(ctxMenu.y, window.innerHeight - 250),
-            background: 'var(--v-modal-bg)',
-            border: '1px solid var(--v-border)',
+            left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - (ctxMenu.kind === 'msg' ? 236 : 190))),
+            top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - (ctxMenu.kind === 'msg' ? 260 : 250))),
           }}
         >
-          {ctxMenu.kind === 'conv' ? (
-            (() => {
-              const c = conversations.find((x) => x.id === ctxMenu.convId);
-              if (!c) return null;
-              return (
-                <>
-                  {c.unread_count > 0 && (
+          {/* Telegram-style Floating Quick Reaction Pill above Message Context Menu */}
+          {ctxMenu.kind === 'msg' &&
+            ctxMenu.msg.status !== 'recalled' &&
+            ctxMenu.msg.status !== 'streaming' && (
+              <div
+                className="mb-1.5 inline-flex items-center gap-0.5 px-2 py-1 rounded-full shadow-2xl"
+                style={{
+                  background: 'var(--v-modal-bg)',
+                  border: '1px solid var(--v-border)',
+                }}
+              >
+                {QUICK_REACTIONS.map((em) => {
+                  const reactedByMe = (reactionsByMsg[ctxMenu.msg.id] || []).some(
+                    (r) => r.emoji === em && r.user_id === profile.id
+                  );
+                  return (
+                    <button
+                      key={em}
+                      type="button"
+                      onClick={() => {
+                        void dispatchCommand({
+                          ToggleReaction: {
+                            conversation_id: ctxMenu.convId,
+                            message_id: ctxMenu.msg.id,
+                            emoji: em,
+                          },
+                        }).catch((err) => onToast(`回应失败: ${String(err)}`, 'error'));
+                        setCtxMenu(null);
+                      }}
+                      title={reactedByMe ? `取消 ${em}` : `回应 ${em}`}
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-[15px] cursor-pointer transition-transform hover:scale-125"
+                      style={{
+                        background: reactedByMe ? 'var(--v-accent-soft)' : 'transparent',
+                      }}
+                    >
+                      {em}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+          <div
+            className="w-44 rounded-xl py-1.5 shadow-2xl text-xs"
+            style={{
+              background: 'var(--v-modal-bg)',
+              border: '1px solid var(--v-border)',
+            }}
+          >
+            {ctxMenu.kind === 'conv' ? (
+              (() => {
+                const c = conversations.find((x) => x.id === ctxMenu.convId);
+                if (!c) return null;
+                return (
+                  <>
+                    {c.unread_count > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void dispatchCommand({ MarkConversationRead: { conversation_id: c.id } });
+                          setCtxMenu(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                      >
+                        标为已读
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
-                        void dispatchCommand({ MarkConversationRead: { conversation_id: c.id } });
+                        void dispatchCommand({ SetConversationFlags: { conversation_id: c.id, pinned: !c.pinned, muted: null } });
                         setCtxMenu(null);
                       }}
                       className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
                     >
-                      标为已读
+                      {c.pinned ? '取消置顶' : '置顶会话'}
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void dispatchCommand({ SetConversationFlags: { conversation_id: c.id, pinned: null, muted: !c.muted } });
+                        setCtxMenu(null);
+                      }}
+                      className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                    >
+                      {c.muted ? '取消免打扰' : '消息免打扰'}
+                    </button>
+                    <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setCtxMenu(null);
+                        try {
+                          const md = await exportConversationMarkdown(c.id);
+                          await navigator.clipboard.writeText(md);
+                          onToast('已导出 Markdown 到剪贴板', 'success');
+                        } catch (err) {
+                          onToast(`导出失败: ${String(err)}`, 'error');
+                        }
+                      }}
+                      className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                    >
+                      导出 Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setCtxMenu(null);
+                        try {
+                          const json = await exportConversationJson(c.id);
+                          await navigator.clipboard.writeText(json);
+                          onToast('已导出 JSON 到剪贴板', 'success');
+                        } catch (err) {
+                          onToast(`导出失败: ${String(err)}`, 'error');
+                        }
+                      }}
+                      className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                    >
+                      导出 JSON
+                    </button>
+                    <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        onConfirm({
+                          title: '清空本地聊天记录',
+                          description: `确定清空「${c.title}」的所有本地消息记录吗？此操作不可撤销。`,
+                          confirmText: '确认清空',
+                          danger: true,
+                          onConfirm: async () => {
+                            try {
+                              await dispatchCommand({ ClearConversationMessages: { conversation_id: c.id } });
+                              onToast('本地聊天记录已清空', 'success');
+                            } catch (err) {
+                              onToast(`清空失败: ${String(err)}`, 'error');
+                            }
+                          },
+                        });
+                      }}
+                      className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
+                    >
+                      清空本地记录
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        onConfirm({
+                          title: '删除会话',
+                          description: `确定删除会话「${c.title}」及其本地消息记录吗？此操作不可撤销。`,
+                          confirmText: '确认删除',
+                          danger: true,
+                          onConfirm: async () => {
+                            try {
+                              await dispatchCommand({ DeleteConversation: { conversation_id: c.id } });
+                              onToast(`已删除会话「${c.title}」`, 'success');
+                            } catch (err) {
+                              onToast(`删除会话失败: ${String(err)}`, 'error');
+                            }
+                          },
+                        });
+                      }}
+                      className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
+                    >
+                      删除会话
+                    </button>
+                  </>
+                );
+              })()
+            ) : (
+              <>
+                {ctxMenu.msg.status !== 'recalled' && ctxMenu.msg.status !== 'streaming' && (
                   <button
                     type="button"
                     onClick={() => {
-                      void dispatchCommand({ SetConversationFlags: { conversation_id: c.id, pinned: !c.pinned, muted: null } });
+                      setReplyTarget(ctxMenu.msg);
                       setCtxMenu(null);
+                      composerRef.current?.focus();
                     }}
                     className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
                   >
-                    {c.pinned ? '取消置顶' : '置顶会话'}
+                    引用回复
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void dispatchCommand({ SetConversationFlags: { conversation_id: c.id, pinned: null, muted: !c.muted } });
-                      setCtxMenu(null);
-                    }}
-                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
-                  >
-                    {c.muted ? '取消免打扰' : '消息免打扰'}
-                  </button>
-                  <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setCtxMenu(null);
-                      try {
-                        const md = await exportConversationMarkdown(c.id);
-                        await navigator.clipboard.writeText(md);
-                        onToast('已导出 Markdown 到剪贴板', 'success');
-                      } catch (err) {
-                        onToast(`导出失败: ${String(err)}`, 'error');
-                      }
-                    }}
-                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
-                  >
-                    导出 Markdown
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setCtxMenu(null);
-                      try {
-                        const json = await exportConversationJson(c.id);
-                        await navigator.clipboard.writeText(json);
-                        onToast('已导出 JSON 到剪贴板', 'success');
-                      } catch (err) {
-                        onToast(`导出失败: ${String(err)}`, 'error');
-                      }
-                    }}
-                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
-                  >
-                    导出 JSON
-                  </button>
-                  <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCtxMenu(null);
-                      onConfirm({
-                        title: '清空本地聊天记录',
-                        description: `确定清空「${c.title}」的所有本地消息记录吗？此操作不可撤销。`,
-                        confirmText: '确认清空',
-                        danger: true,
-                        onConfirm: async () => {
-                          try {
-                            await dispatchCommand({ ClearConversationMessages: { conversation_id: c.id } });
-                            onToast('本地聊天记录已清空', 'success');
-                          } catch (err) {
-                            onToast(`清空失败: ${String(err)}`, 'error');
-                          }
-                        },
-                      });
-                    }}
-                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
-                  >
-                    清空本地记录
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCtxMenu(null);
-                      onConfirm({
-                        title: '删除会话',
-                        description: `确定删除会话「${c.title}」及其本地消息记录吗？此操作不可撤销。`,
-                        confirmText: '确认删除',
-                        danger: true,
-                        onConfirm: async () => {
-                          try {
-                            await dispatchCommand({ DeleteConversation: { conversation_id: c.id } });
-                            onToast(`已删除会话「${c.title}」`, 'success');
-                          } catch (err) {
-                            onToast(`删除会话失败: ${String(err)}`, 'error');
-                          }
-                        },
-                      });
-                    }}
-                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
-                  >
-                    删除会话
-                  </button>
-                </>
-              );
-            })()
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setReplyTarget(ctxMenu.msg);
-                  setCtxMenu(null);
-                  composerRef.current?.focus();
-                }}
-                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
-              >
-                引用回复
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(plainPreview(ctxMenu.msg.segments));
-                  onToast('已复制消息原文', 'success');
-                  setCtxMenu(null);
-                }}
-                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
-              >
-                复制原文
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void dispatchCommand({
-                    ToggleReaction: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id, emoji: '👍' },
-                  });
-                  setCtxMenu(null);
-                }}
-                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
-              >
-                点赞 👍
-              </button>
-              <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
-              {ctxMenu.msg.sender_id === profile.id && ctxMenu.msg.status !== 'recalled' && (
+                )}
                 <button
                   type="button"
                   onClick={() => {
-                    void dispatchCommand({
-                      RecallMessage: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id },
-                    }).catch((err) => onToast(`撤回失败: ${String(err)}`, 'error'));
+                    void navigator.clipboard.writeText(plainPreview(ctxMenu.msg.segments));
+                    onToast('已复制消息原文', 'success');
                     setCtxMenu(null);
                   }}
                   className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
                 >
-                  撤回消息
+                  复制原文
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  void dispatchCommand({
-                    DeleteMessageLocal: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id },
-                  }).catch((err) => onToast(`删除失败: ${String(err)}`, 'error'));
-                  setCtxMenu(null);
-                }}
-                className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
-              >
-                本地删除
-              </button>
-            </>
-          )}
+                <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
+                {ctxMenu.msg.sender_id === profile.id && ctxMenu.msg.status !== 'recalled' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void dispatchCommand({
+                        RecallMessage: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id },
+                      }).catch((err) => onToast(`撤回失败: ${String(err)}`, 'error'));
+                      setCtxMenu(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5"
+                  >
+                    撤回消息
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    void dispatchCommand({
+                      DeleteMessageLocal: { conversation_id: ctxMenu.convId, message_id: ctxMenu.msg.id },
+                    }).catch((err) => onToast(`删除失败: ${String(err)}`, 'error'));
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 text-red-500"
+                >
+                  本地删除
+                </button>
+              </>
+            )}
+          </div>
         </div>
       )}
     </div>

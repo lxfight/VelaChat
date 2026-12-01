@@ -5,27 +5,33 @@
   --v-titlebar: #ebecef;
   --v-rail: #ebecef;
   --v-sidebar: #ffffff;
-  --v-canvas: #f2f3f5;
+  --v-canvas: #eef2f6;
+  --v-chat-bg: #e8eff6;
   --v-surface: #ffffff;
-  --v-surface-hover: #f3f4f6;
-  --v-surface-active: #e8f3ff;
-  --v-input-bg: #f2f3f5;
-  --v-border: #e5e7eb;
-  --v-border-subtle: #eff0f2;
-  --v-text: #111827;
-  --v-text-sec: #4b5563;
-  --v-text-muted: #9ca3af;
-  --v-accent: #0099ff;
-  --v-accent-soft: #e6f4ff;
-  --v-accent-text: #0077cc;
-  --v-bubble-self: #0099ff;
-  --v-bubble-self-text: #ffffff;
+  --v-surface-hover: #f3f5f8;
+  --v-surface-active: #e6f2ff;
+  --v-input-bg: #f1f4f8;
+  --v-pill-bg: #ffffff;
+  --v-border: #dfe5ec;
+  --v-border-subtle: #ebeef3;
+  --v-text: #0f172a;
+  --v-text-sec: #475569;
+  --v-text-muted: #8b95a5;
+  --v-accent: #1d9bf0;
+  --v-accent-soft: #e3f3ff;
+  --v-accent-text: #0b74c4;
+  --v-bubble-self: #ddf1ff;
+  --v-bubble-self-text: #0f172a;
+  --v-bubble-self-meta: #3f84ba;
   --v-bubble-peer: #ffffff;
-  --v-bubble-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --v-code-bg: #f6f8fa;
-  --v-code-header: #eef1f4;
-  --v-code-text: #1f2937;
-  --v-table-head: #f3f4f6;
+  --v-bubble-peer-meta: #8b95a5;
+  --v-bubble-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --v-date-pill-bg: rgba(15, 23, 42, 0.28);
+  --v-date-pill-text: #ffffff;
+  --v-code-bg: #f3f6fa;
+  --v-code-header: #e8edf4;
+  --v-code-text: #1e293b;
+  --v-table-head: #f1f5f9;
   --v-modal-bg: #ffffff;
   --v-overlay: rgba(15, 23, 42, 0.34);
   --v-syn-keyword: #7c3aed;
@@ -36,36 +42,42 @@
 }
 
 [data-theme="dark"] {
-  --v-titlebar: #171717;
-  --v-rail: #171717;
-  --v-sidebar: #1e1e1e;
-  --v-canvas: #141414;
-  --v-surface: #1e1e1e;
-  --v-surface-hover: #282828;
-  --v-surface-active: #1b314a;
-  --v-input-bg: #262626;
-  --v-border: #2c2c2c;
-  --v-border-subtle: #242424;
-  --v-text: #f3f4f6;
-  --v-text-sec: #a1a1aa;
-  --v-text-muted: #71717a;
-  --v-accent: #0091ff;
-  --v-accent-soft: #17304d;
-  --v-accent-text: #60b8ff;
-  --v-bubble-self: #007acc;
-  --v-bubble-self-text: #ffffff;
-  --v-bubble-peer: #262626;
-  --v-bubble-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --v-code-bg: #111317;
-  --v-code-header: #1a1d24;
-  --v-code-text: #d4d4d8;
-  --v-table-head: #1c1f24;
-  --v-modal-bg: #222222;
+  --v-titlebar: #17212b;
+  --v-rail: #17212b;
+  --v-sidebar: #17212b;
+  --v-canvas: #0e1621;
+  --v-chat-bg: #0e1621;
+  --v-surface: #17212b;
+  --v-surface-hover: #202b36;
+  --v-surface-active: #203449;
+  --v-input-bg: #242f3d;
+  --v-pill-bg: #17212b;
+  --v-border: #233040;
+  --v-border-subtle: #1d2836;
+  --v-text: #f1f5f9;
+  --v-text-sec: #9fb0c3;
+  --v-text-muted: #6c7f93;
+  --v-accent: #38a3f1;
+  --v-accent-soft: #1b3650;
+  --v-accent-text: #6bc0ff;
+  --v-bubble-self: #264a70;
+  --v-bubble-self-text: #f4f8fc;
+  --v-bubble-self-meta: #8eb7dc;
+  --v-bubble-peer: #182533;
+  --v-bubble-peer-meta: #6e8297;
+  --v-bubble-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --v-date-pill-bg: rgba(24, 37, 51, 0.84);
+  --v-date-pill-text: #dce6f0;
+  --v-code-bg: #101924;
+  --v-code-header: #162230;
+  --v-code-text: #d7e2ee;
+  --v-table-head: #1c2a3a;
+  --v-modal-bg: #17212b;
   --v-overlay: rgba(0, 0, 0, 0.58);
   --v-syn-keyword: #c4b5fd;
   --v-syn-string: #6ee7b7;
   --v-syn-number: #fcd34d;
-  --v-syn-comment: #71717a;
+  --v-syn-comment: #6e8297;
   --v-syn-key: #7dd3fc;
 }
 
@@ -81,6 +93,12 @@ html, body, #root {
   -webkit-font-smoothing: antialiased;
 }
 
+.vela-chat-canvas {
+  background-color: var(--v-chat-bg);
+  background-image: radial-gradient(rgba(120, 145, 175, 0.14) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
 .vela-scroll::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -94,16 +112,6 @@ html, body, #root {
 }
 .vela-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(128, 128, 128, 0.48);
-}
-
-.msg-row:hover .msg-hover-pill {
-  opacity: 1;
-  pointer-events: auto;
-}
-.msg-hover-pill {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.14s ease;
 }
 
 @keyframes blinkCaret {
@@ -125,7 +133,6 @@ html, body, #root {
 .vela-bubble {
   max-width: 100%;
   min-width: 0;
-  overflow: hidden;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -140,10 +147,10 @@ html, body, #root {
 }
 
 @keyframes msgFlash {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 153, 255, 0); }
-  25%, 65% { box-shadow: 0 0 0 3px rgba(0, 153, 255, 0.52); }
+  0%, 100% { box-shadow: 0 0 0 0 rgba(29, 155, 240, 0); }
+  25%, 65% { box-shadow: 0 0 0 3px rgba(29, 155, 240, 0.48); }
 }
 .msg-jump-flash {
   animation: msgFlash 1.4s ease;
-  border-radius: 12px;
+  border-radius: 16px;
 }

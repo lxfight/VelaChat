@@ -471,6 +471,7 @@ export default function App() {
           <ChatView
             profile={profile}
             entities={entities}
+            isDark={effectiveTheme === 'dark'}
             conversations={conversations}
             selectedConvId={selectedConvId}
             onSelectConv={handleSelectConv}

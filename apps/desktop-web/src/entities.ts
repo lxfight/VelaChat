@@ -204,6 +204,50 @@ export interface BotEditorDraft {
   streamEnabled: boolean;
 }
 
+const TG_NAME_COLORS_LIGHT = [
+  '#1f78c1', // ocean blue
+  '#7c4dff', // violet
+  '#1b8a5a', // emerald
+  '#c95b1e', // amber orange
+  '#c62865', // rose crimson
+  '#00838f', // deep cyan
+  '#5e35b1', // indigo
+];
+
+const TG_NAME_COLORS_DARK = [
+  '#6bc0ff',
+  '#b69cff',
+  '#6ee7b7',
+  '#fbbf77',
+  '#f48fb1',
+  '#5eead4',
+  '#a5b4fc',
+];
+
+/**
+ * Deterministic Telegram-style per-actor accent color for in-bubble sender names & reply bars.
+ */
+export function actorAccentColor(seed: string, isDark: boolean): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  const palette = isDark ? TG_NAME_COLORS_DARK : TG_NAME_COLORS_LIGHT;
+  return palette[hash % palette.length];
+}
+
+export function formatDateDividerLabel(tsMs: number): string {
+  const d = new Date(tsMs);
+  const now = new Date();
+  const sameYear = d.getFullYear() === now.getFullYear();
+  const dayStart = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diffDays = Math.round((dayStart(now) - dayStart(d)) / 86400000);
+  if (diffDays === 0) return '今天';
+  if (diffDays === 1) return '昨天';
+  if (sameYear) return `${d.getMonth() + 1}月${d.getDate()}日`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
 export class BotDraftMapper {
   static fromBot(bot: BotConfig): BotEditorDraft {
     return {
