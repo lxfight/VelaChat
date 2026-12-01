@@ -16,17 +16,15 @@ import {
 } from 'lucide-react';
 import {
   type BlobUploadDto,
-  type BotConfig,
-  type BotConnectionState,
   type ChatMessage,
   type Conversation,
-  type GroupMember,
   type MessageReaction,
   type MessageSegment,
   type UserProfile,
   formatTimeHM,
   plainPreview,
 } from '../types';
+import type { EntityRegistry, ResolvedActor } from '../entities';
 import {
   dispatchCommand,
   exportConversationJson,
@@ -67,18 +65,15 @@ export interface LightboxImageItem {
 
 interface ChatViewProps {
   profile: UserProfile;
+  entities: EntityRegistry;
   conversations: Conversation[];
   selectedConvId: string | null;
   onSelectConv: (id: string) => void;
   onJumpToMessageInConv: (convId: string, msgId: string) => void;
   onLoadOlderMessages: (convId: string) => Promise<number>;
   messagesByConv: Record<string, ChatMessage[]>;
-  membersByGroup: Record<string, GroupMember[]>;
   reactionsByMsg: Record<string, MessageReaction[]>;
-  bots: [BotConfig, BotConnectionState][];
   mediaBaseUrl: string;
-  avatarForSender: (convId: string, senderId: string, kind: ChatMessage['sender_kind']) => string | null;
-  avatarForConversation: (conv: Conversation) => string | null;
   highlightMsgId: string | null;
   onClearHighlight: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
@@ -97,7 +92,7 @@ type SidebarFilter = 'all' | 'unread' | 'group' | 'private';
 
 type MentionCandidate =
   | { kind: 'all'; id: '__all__'; display: string }
-  | { kind: 'member'; id: string; display: string; member: GroupMember };
+  | { kind: 'member'; id: string; display: string; actor: ResolvedActor };
 
 function loadSavedDrafts(): Record<string, string> {
   try {
@@ -120,17 +115,15 @@ function saveDrafts(drafts: Record<string, string>) {
 
 export function ChatView({
   profile,
+  entities,
   conversations,
   selectedConvId,
   onSelectConv,
   onJumpToMessageInConv,
   onLoadOlderMessages,
   messagesByConv,
-  membersByGroup,
   reactionsByMsg,
   mediaBaseUrl,
-  avatarForSender,
-  avatarForConversation,
   highlightMsgId,
   onClearHighlight,
   searchInputRef,
@@ -148,7 +141,7 @@ export function ChatView({
   const [memberSearch, setMemberSearch] = useState('');
   const [showEmoji, setShowEmoji] = useState(false);
   const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
-  const [memberPopover, setMemberPopover] = useState<GroupMember | null>(null);
+  const [memberPopoverUserId, setMemberPopoverUserId] = useState<string | null>(null);
   const [editingCardVal, setEditingCardVal] = useState('');
   const [showCardEdit, setShowCardEdit] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
@@ -176,12 +169,26 @@ export function ChatView({
     () => conversations.find((c) => c.id === selectedConvId) || conversations[0] || null,
     [conversations, selectedConvId]
   );
+  const resolvedCurrentConv = useMemo(
+    () => (currentConv ? entities.resolveConversation(currentConv) : null),
+    [entities, currentConv]
+  );
   const isGroup = currentConv?.kind === 'group';
   const currentMessages = currentConv ? messagesByConv[currentConv.id] || [] : [];
-  const currentMembers = currentConv ? membersByGroup[currentConv.id] || [] : [];
+  const currentMembers = useMemo(
+    () => (currentConv && isGroup ? entities.resolveGroupMembers(currentConv.id) : []),
+    [entities, currentConv, isGroup]
+  );
   const myGroupRole = useMemo(
-    () => currentMembers.find((m) => m.user_id === profile.id)?.role || 'member',
+    () => currentMembers.find((m) => m.id === profile.id)?.role || 'member',
     [currentMembers, profile.id]
+  );
+  const memberPopover = useMemo(
+    () =>
+      memberPopoverUserId && currentConv
+        ? entities.resolveActor(memberPopoverUserId, { convId: currentConv.id })
+        : null,
+    [entities, memberPopoverUserId, currentConv]
   );
 
   // Persist drafts to localStorage
@@ -191,9 +198,11 @@ export function ChatView({
 
   // Native Tauri v2 file drag-and-drop from OS Explorer
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     void getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (cancelled) return;
         if (event.payload.type === 'enter' || event.payload.type === 'over') {
           setDraggingOver(true);
         } else if (event.payload.type === 'leave') {
@@ -214,9 +223,14 @@ export function ChatView({
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [onToast]);
@@ -237,7 +251,7 @@ export function ChatView({
       setComposerText(restored);
       setCursorPos(restored.length);
       setReplyTarget(null);
-      setMemberPopover(null);
+      setMemberPopoverUserId(null);
       setShowCardEdit(false);
       setCtxMenu(null);
       setReactionPickerMsgId(null);
@@ -255,7 +269,7 @@ export function ChatView({
     const closeAll = () => {
       setShowPlusMenu(false);
       setShowEmoji(false);
-      setMemberPopover(null);
+      setMemberPopoverUserId(null);
       setShowCardEdit(false);
       setCtxMenu(null);
       setReactionPickerMsgId(null);
@@ -377,11 +391,16 @@ export function ChatView({
       out.push({ kind: 'all', id: '__all__', display: '全体成员' });
     }
     const members = currentMembers
-      .filter((m) => m.user_id !== profile.id)
-      .filter((m) => !kw || m.nickname.toLowerCase().includes(kw) || m.card.toLowerCase().includes(kw))
+      .filter((m) => m.id !== profile.id)
+      .filter(
+        (m) =>
+          !kw ||
+          m.nickname.toLowerCase().includes(kw) ||
+          m.displayName.toLowerCase().includes(kw)
+      )
       .sort((a, b) => Number(b.kind === 'bot') - Number(a.kind === 'bot'));
     for (const m of members) {
-      out.push({ kind: 'member', id: m.user_id, display: m.card || m.nickname, member: m });
+      out.push({ kind: 'member', id: m.id, display: m.displayName, actor: m });
     }
     return out;
   }, [atKeyword, currentMembers, profile.id]);
@@ -535,13 +554,13 @@ export function ChatView({
       },
     ];
     for (const m of currentMembers) {
-      const disp = m.card || m.nickname;
+      const disp = m.displayName;
       tokens.push({
         token: `@${disp}`,
         seg: {
           type: 'at',
-          target_id: m.user_id,
-          target_numeric_id: m.numeric_id,
+          target_id: m.id,
+          target_numeric_id: m.numericId,
           display: disp,
           is_all: false,
         },
@@ -551,8 +570,8 @@ export function ChatView({
           token: `@${m.nickname}`,
           seg: {
             type: 'at',
-            target_id: m.user_id,
-            target_numeric_id: m.numeric_id,
+            target_id: m.id,
+            target_numeric_id: m.numericId,
             display: disp,
             is_all: false,
           },
@@ -667,25 +686,31 @@ export function ChatView({
   const filteredConversations = useMemo(() => {
     const q = sidebarQuery.trim().toLowerCase();
     return conversations.filter((c) => {
-      if (q && !c.title.toLowerCase().includes(q)) return false;
+      const rc = entities.resolveConversation(c);
+      if (q && !rc.title.toLowerCase().includes(q) && !rc.description.toLowerCase().includes(q)) {
+        return false;
+      }
       if (sidebarFilter === 'unread' && c.unread_count === 0) return false;
       if (sidebarFilter === 'group' && c.kind !== 'group') return false;
       if (sidebarFilter === 'private' && c.kind !== 'private') return false;
       return true;
     });
-  }, [conversations, sidebarQuery, sidebarFilter]);
+  }, [conversations, entities, sidebarQuery, sidebarFilter]);
 
   const filteredMembers = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
     if (!q) return currentMembers;
     return currentMembers.filter(
-      (m) => m.nickname.toLowerCase().includes(q) || m.card.toLowerCase().includes(q) || String(m.numeric_id).includes(q)
+      (m) =>
+        m.nickname.toLowerCase().includes(q) ||
+        m.displayName.toLowerCase().includes(q) ||
+        String(m.numericId).includes(q)
     );
   }, [currentMembers, memberSearch]);
 
-  const openMemberCard = (mem: GroupMember) => {
-    setMemberPopover(mem);
-    setEditingCardVal(mem.card || mem.nickname);
+  const openMemberCard = (actor: ResolvedActor) => {
+    setMemberPopoverUserId(actor.id);
+    setEditingCardVal(actor.card || actor.displayName);
     setShowCardEdit(false);
   };
 
@@ -858,6 +883,8 @@ export function ChatView({
               </div>
               {ftsHits.slice(0, 8).map((hit) => {
                 const hitConv = conversations.find((x) => x.id === hit.conversation_id);
+                const hitSender = entities.resolveMessageSender(hit);
+                const hitConvTitle = hitConv ? entities.resolveConversation(hitConv).title : '';
                 return (
                   <div
                     key={hit.id}
@@ -866,10 +893,10 @@ export function ChatView({
                   >
                     <div className="flex items-center justify-between gap-1 text-[11px]">
                       <span className="font-medium truncate" style={{ color: 'var(--v-accent-text)' }}>
-                        {hit.sender_name}
+                        {hitSender.displayName}
                       </span>
                       <span className="text-[9.5px] shrink-0" style={{ color: 'var(--v-text-muted)' }}>
-                        {hitConv?.title || ''}
+                        {hitConvTitle}
                       </span>
                     </div>
                     <div className="text-[11px] truncate" style={{ color: 'var(--v-text-sec)' }}>
@@ -887,6 +914,7 @@ export function ChatView({
             </div>
           ) : (
             filteredConversations.map((c) => {
+              const rc = entities.resolveConversation(c);
               const active = c.id === currentConv?.id;
               const draft = drafts[c.id];
               const oneLinePreview = (c.last_message_preview || '暂无消息').replace(/\s+/g, ' ');
@@ -909,10 +937,10 @@ export function ChatView({
                   }}
                 >
                   <Avatar
-                    blobHash={avatarForConversation(c)}
+                    blobHash={rc.avatarBlob}
                     mediaBaseUrl={mediaBaseUrl}
                     seed={c.id}
-                    name={c.title}
+                    name={rc.title}
                     size={40}
                   />
                   <div className="flex-1 min-w-0">
@@ -921,7 +949,7 @@ export function ChatView({
                         {c.pinned && (
                           <Pin size={10} style={{ color: 'var(--v-accent)' }} className="shrink-0" />
                         )}
-                        <span className="text-[13px] font-medium truncate">{c.title}</span>
+                        <span className="text-[13px] font-medium truncate">{rc.title}</span>
                         {c.group_mode === 'p2p' && (
                           <span
                             className="px-1 rounded text-[9px] shrink-0"
@@ -987,8 +1015,10 @@ export function ChatView({
               style={{ background: 'var(--v-canvas)', borderBottom: '1px solid var(--v-border)' }}
             >
               <div className="flex items-center gap-2 min-w-0">
-                <h1 className="text-[15px] font-semibold truncate">{currentConv.title}</h1>
-                {isGroup && (
+                <h1 className="text-[15px] font-semibold truncate">
+                  {resolvedCurrentConv?.title || currentConv.title}
+                </h1>
+                {isGroup ? (
                   <>
                     <span className="text-xs shrink-0" style={{ color: 'var(--v-text-muted)' }}>
                       ({currentMembers.length})
@@ -1000,6 +1030,31 @@ export function ChatView({
                       {currentConv.group_mode === 'p2p' ? 'P2P 联机' : '本地群'}
                     </span>
                   </>
+                ) : (
+                  resolvedCurrentConv?.boundBot && (
+                    <>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                        style={{
+                          background:
+                            resolvedCurrentConv.boundBotState?.state === 'connected'
+                              ? 'rgba(16,185,129,0.14)'
+                              : 'var(--v-input-bg)',
+                          color:
+                            resolvedCurrentConv.boundBotState?.state === 'connected'
+                              ? '#10b981'
+                              : 'var(--v-text-muted)',
+                        }}
+                      >
+                        {resolvedCurrentConv.boundBotState?.state === 'connected' ? 'BOT 在线' : 'BOT'}
+                      </span>
+                      {resolvedCurrentConv.description && (
+                        <span className="text-xs truncate" style={{ color: 'var(--v-text-muted)' }}>
+                          · {resolvedCurrentConv.description}
+                        </span>
+                      )}
+                    </>
+                  )
                 )}
               </div>
 
@@ -1093,7 +1148,9 @@ export function ChatView({
                     })
                     .join('');
 
-                  const senderMember = isGroup ? currentMembers.find((gm) => gm.user_id === m.sender_id) : undefined;
+                  const sender = entities.resolveMessageSender(m);
+                  const canInspectSender = Boolean(isGroup && currentMembers.some((gm) => gm.id === m.sender_id));
+                  const replyRefSender = replyRef ? entities.resolveMessageSender(replyRef) : null;
 
                   return (
                     <React.Fragment key={m.id}>
@@ -1120,20 +1177,20 @@ export function ChatView({
                           <div className="w-9 shrink-0" />
                         ) : (
                           <Avatar
-                            blobHash={avatarForSender(currentConv.id, m.sender_id, m.sender_kind)}
+                            blobHash={sender.avatarBlob}
                             mediaBaseUrl={mediaBaseUrl}
-                            seed={m.sender_id}
-                            name={m.sender_name}
+                            seed={sender.id}
+                            name={sender.displayName}
                             size={36}
                             onClick={
-                              senderMember
+                              canInspectSender
                                 ? (e) => {
                                     e.stopPropagation();
-                                    openMemberCard(senderMember);
+                                    openMemberCard(sender);
                                   }
                                 : undefined
                             }
-                            title={senderMember ? `查看 ${m.sender_name} 名片与操作` : undefined}
+                            title={canInspectSender ? `查看 ${sender.displayName} 名片与操作` : undefined}
                           />
                         )}
 
@@ -1142,19 +1199,19 @@ export function ChatView({
                             <div className="flex items-center gap-1.5 mb-1 max-w-full">
                               <span
                                 onClick={
-                                  senderMember
+                                  canInspectSender
                                     ? (e) => {
                                         e.stopPropagation();
-                                        openMemberCard(senderMember);
+                                        openMemberCard(sender);
                                       }
                                     : undefined
                                 }
-                                className={`text-[11.5px] truncate ${senderMember ? 'cursor-pointer hover:underline' : ''}`}
+                                className={`text-[11.5px] truncate ${canInspectSender ? 'cursor-pointer hover:underline' : ''}`}
                                 style={{ color: 'var(--v-text-sec)' }}
                               >
-                                {senderMember?.card || m.sender_name}
+                                {sender.displayName}
                               </span>
-                              {m.sender_kind === 'bot' && (
+                              {sender.kind === 'bot' && (
                                 <span
                                   className="px-1.5 rounded text-[9.5px] font-medium shrink-0"
                                   style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
@@ -1207,8 +1264,8 @@ export function ChatView({
                                       }}
                                       title={replyRef ? '点击定位到被引用消息' : undefined}
                                     >
-                                      {replyRef
-                                        ? `${replyRef.sender_name}: ${plainPreview(replyRef.segments).slice(0, 60)}`
+                                      {replyRef && replyRefSender
+                                        ? `${replyRefSender.displayName}: ${plainPreview(replyRef.segments).slice(0, 60)}`
                                         : '引用消息'}
                                     </div>
                                   )}
@@ -1471,14 +1528,14 @@ export function ChatView({
                         ) : (
                           <>
                             <Avatar
-                              blobHash={avatarForSender(currentConv.id, cand.member.user_id, cand.member.kind)}
+                              blobHash={cand.actor.avatarBlob}
                               mediaBaseUrl={mediaBaseUrl}
-                              seed={cand.member.user_id}
+                              seed={cand.actor.id}
                               name={cand.display}
                               size={20}
                             />
                             <span className="truncate">{cand.display}</span>
-                            {cand.member.kind === 'bot' ? (
+                            {cand.actor.kind === 'bot' ? (
                               <span
                                 className="ml-auto px-1 rounded text-[9px] shrink-0"
                                 style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
@@ -1575,7 +1632,7 @@ export function ChatView({
                   }}
                 >
                   <span className="truncate">
-                    回复 {replyTarget.sender_name}: {plainPreview(replyTarget.segments)}
+                    回复 {entities.resolveMessageSender(replyTarget).displayName}: {plainPreview(replyTarget.segments)}
                   </span>
                   <button type="button" onClick={() => setReplyTarget(null)} className="ml-2 cursor-pointer hover:text-red-500">
                     ✕
@@ -1793,50 +1850,47 @@ export function ChatView({
             )}
 
             <div className="flex-1 min-h-0 overflow-y-auto vela-scroll space-y-0.5">
-              {filteredMembers.map((mem) => {
-                const display = mem.card || mem.nickname;
-                return (
-                  <div
-                    key={mem.user_id}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openMemberCard(mem);
-                    }}
-                    className="px-2 py-1.5 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
-                  >
-                    <Avatar
-                      blobHash={avatarForSender(currentConv.id, mem.user_id, mem.kind)}
-                      mediaBaseUrl={mediaBaseUrl}
-                      seed={mem.user_id}
-                      name={display}
-                      size={28}
-                      dotColor={mem.online ? '#10b981' : '#9ca3af'}
-                    />
-                    <span className="text-xs truncate flex-1 min-w-0">{display}</span>
-                    {mem.role === 'owner' && (
-                      <span className="px-1 rounded text-[9px] shrink-0" style={{ background: '#fef3c7', color: '#b45309' }}>
-                        群主
-                      </span>
-                    )}
-                    {mem.role === 'admin' && (
-                      <span
-                        className="px-1 rounded text-[9px] shrink-0"
-                        style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-                      >
-                        管理
-                      </span>
-                    )}
-                    {mem.kind === 'bot' && (
-                      <span
-                        className="px-1 rounded text-[9px] shrink-0"
-                        style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-                      >
-                        BOT
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
+              {filteredMembers.map((mem) => (
+                <div
+                  key={mem.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openMemberCard(mem);
+                  }}
+                  className="px-2 py-1.5 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+                >
+                  <Avatar
+                    blobHash={mem.avatarBlob}
+                    mediaBaseUrl={mediaBaseUrl}
+                    seed={mem.id}
+                    name={mem.displayName}
+                    size={28}
+                    dotColor={mem.online ? '#10b981' : '#9ca3af'}
+                  />
+                  <span className="text-xs truncate flex-1 min-w-0">{mem.displayName}</span>
+                  {mem.role === 'owner' && (
+                    <span className="px-1 rounded text-[9px] shrink-0" style={{ background: '#fef3c7', color: '#b45309' }}>
+                      群主
+                    </span>
+                  )}
+                  {mem.role === 'admin' && (
+                    <span
+                      className="px-1 rounded text-[9px] shrink-0"
+                      style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                    >
+                      管理
+                    </span>
+                  )}
+                  {mem.kind === 'bot' && (
+                    <span
+                      className="px-1 rounded text-[9px] shrink-0"
+                      style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                    >
+                      BOT
+                    </span>
+                  )}
+                </div>
+              ))}
             </div>
           </div>
 
@@ -1883,7 +1937,7 @@ export function ChatView({
         </aside>
       )}
 
-      {/* Member Card Governance Popover (Triggered from Drawer OR Message Stream Avatar!) */}
+      {/* Member Card Governance Popover (Live-Resolved via EntityRegistry!) */}
       {memberPopover && currentConv && (
         <div
           onClick={(e) => e.stopPropagation()}
@@ -1892,16 +1946,16 @@ export function ChatView({
         >
           <div className="flex items-center gap-3">
             <Avatar
-              blobHash={avatarForSender(currentConv.id, memberPopover.user_id, memberPopover.kind)}
+              blobHash={memberPopover.avatarBlob}
               mediaBaseUrl={mediaBaseUrl}
-              seed={memberPopover.user_id}
-              name={memberPopover.card || memberPopover.nickname}
+              seed={memberPopover.id}
+              name={memberPopover.displayName}
               size={44}
             />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <span className="font-semibold text-sm truncate">
-                  {memberPopover.card || memberPopover.nickname}
+                  {memberPopover.displayName}
                 </span>
                 {memberPopover.role === 'owner' && (
                   <span className="px-1 rounded text-[9px]" style={{ background: '#fef3c7', color: '#b45309' }}>
@@ -1913,15 +1967,29 @@ export function ChatView({
                     管理
                   </span>
                 )}
+                {memberPopover.kind === 'bot' && (
+                  <span className="px-1 rounded text-[9px]" style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}>
+                    BOT
+                  </span>
+                )}
               </div>
               <div className="text-[11px] truncate" style={{ color: 'var(--v-text-muted)' }}>
-                昵称: {memberPopover.nickname} · ID: {memberPopover.numeric_id}
+                昵称: {memberPopover.nickname} · ID: {memberPopover.numericId}
               </div>
             </div>
           </div>
 
+          {memberPopover.bio && (
+            <div
+              className="px-2.5 py-1.5 rounded-lg text-[11px] leading-relaxed break-words"
+              style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+            >
+              {memberPopover.bio}
+            </div>
+          )}
+
           {/* Inline Edit Group Card */}
-          {(memberPopover.user_id === profile.id || myGroupRole === 'owner' || myGroupRole === 'admin') && (
+          {(memberPopover.id === profile.id || myGroupRole === 'owner' || myGroupRole === 'admin') && (
             <div className="text-xs">
               {showCardEdit ? (
                 <div className="flex gap-1.5">
@@ -1941,13 +2009,13 @@ export function ChatView({
                             group_id: currentConv.id,
                             action: {
                               kind: 'set_member_card',
-                              target_user_id: memberPopover.user_id,
+                              target_user_id: memberPopover.id,
                               card: editingCardVal.trim(),
                             },
                           },
                         });
                         onToast('群名片已更新', 'success');
-                        setMemberPopover(null);
+                        setMemberPopoverUserId(null);
                       } catch (err) {
                         onToast(`修改名片失败: ${String(err)}`, 'error');
                       }
@@ -1975,9 +2043,9 @@ export function ChatView({
             <button
               type="button"
               onClick={() => {
-                void dispatchCommand({ SendPoke: { conversation_id: currentConv.id, target_id: memberPopover.user_id } })
+                void dispatchCommand({ SendPoke: { conversation_id: currentConv.id, target_id: memberPopover.id } })
                   .catch((err) => onToast(`拍一拍失败: ${String(err)}`, 'error'));
-                setMemberPopover(null);
+                setMemberPopoverUserId(null);
               }}
               className="py-1.5 rounded-lg cursor-pointer hover:opacity-85"
               style={{ background: 'var(--v-input-bg)' }}
@@ -1987,8 +2055,8 @@ export function ChatView({
             <button
               type="button"
               onClick={() => {
-                insertAtCursor(`@${memberPopover.card || memberPopover.nickname} `);
-                setMemberPopover(null);
+                insertAtCursor(`@${memberPopover.displayName} `);
+                setMemberPopoverUserId(null);
               }}
               className="py-1.5 rounded-lg cursor-pointer hover:opacity-85"
               style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
@@ -1997,7 +2065,7 @@ export function ChatView({
             </button>
 
             {memberPopover.role !== 'owner' &&
-              memberPopover.user_id !== profile.id &&
+              memberPopover.id !== profile.id &&
               (myGroupRole === 'owner' || myGroupRole === 'admin') && (
                 <>
                   {myGroupRole === 'owner' && (
@@ -2011,13 +2079,13 @@ export function ChatView({
                               group_id: currentConv.id,
                               action: {
                                 kind: 'set_member_role',
-                                target_user_id: memberPopover.user_id,
+                                target_user_id: memberPopover.id,
                                 role: nextRole,
                               },
                             },
                           });
                           onToast(nextRole === 'admin' ? '已设为管理员' : '已取消管理员', 'success');
-                          setMemberPopover(null);
+                          setMemberPopoverUserId(null);
                         } catch (err) {
                           onToast(`权限设置失败: ${String(err)}`, 'error');
                         }
@@ -2036,10 +2104,10 @@ export function ChatView({
                         await dispatchCommand({
                           ApplyGovernance: {
                             group_id: currentConv.id,
-                            action: { kind: 'ban_member', target_user_id: memberPopover.user_id, duration_secs: 600 },
+                            action: { kind: 'ban_member', target_user_id: memberPopover.id, duration_secs: 600 },
                           },
                         });
-                        setMemberPopover(null);
+                        setMemberPopoverUserId(null);
                         onToast('已禁言该成员 10 分钟', 'success');
                       } catch (err) {
                         onToast(`禁言失败: ${String(err)}`, 'error');
@@ -2057,10 +2125,10 @@ export function ChatView({
                         await dispatchCommand({
                           ApplyGovernance: {
                             group_id: currentConv.id,
-                            action: { kind: 'ban_member', target_user_id: memberPopover.user_id, duration_secs: 0 },
+                            action: { kind: 'ban_member', target_user_id: memberPopover.id, duration_secs: 0 },
                           },
                         });
-                        setMemberPopover(null);
+                        setMemberPopoverUserId(null);
                         onToast('已解除禁言', 'success');
                       } catch (err) {
                         onToast(`解禁失败: ${String(err)}`, 'error');
@@ -2076,10 +2144,10 @@ export function ChatView({
                     type="button"
                     onClick={() => {
                       const target = memberPopover;
-                      setMemberPopover(null);
+                      setMemberPopoverUserId(null);
                       onConfirm({
                         title: target.kind === 'bot' ? '移出本群 Bot' : '踢出群成员',
-                        description: `确定将「${target.card || target.nickname}」${
+                        description: `确定将「${target.displayName}」${
                           target.kind === 'bot' ? '移出当前群聊' : '踢出当前群聊'
                         }吗？`,
                         confirmText: target.kind === 'bot' ? '确认移出' : '确认踢出',
@@ -2088,15 +2156,15 @@ export function ChatView({
                           try {
                             await dispatchCommand(
                               target.kind === 'bot'
-                                ? { RemoveBotFromGroup: { group_id: currentConv.id, bot_id: target.user_id } }
+                                ? { RemoveBotFromGroup: { group_id: currentConv.id, bot_id: target.id } }
                                 : {
                                     ApplyGovernance: {
                                       group_id: currentConv.id,
-                                      action: { kind: 'kick_member', target_user_id: target.user_id },
+                                      action: { kind: 'kick_member', target_user_id: target.id },
                                     },
                                   }
                             );
-                            onToast(`已将「${target.card || target.nickname}」移出群聊`, 'success');
+                            onToast(`已将「${target.displayName}」移出群聊`, 'success');
                           } catch (err) {
                             onToast(`操作失败: ${String(err)}`, 'error');
                           }

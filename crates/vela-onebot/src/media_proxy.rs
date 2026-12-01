@@ -41,6 +41,12 @@ impl LocalMediaProxy {
     }
 }
 
+impl Drop for LocalMediaProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 async fn serve_blob(
     State(storage): State<Storage>,
     Path(hash): Path<String>,

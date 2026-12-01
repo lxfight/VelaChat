@@ -11,9 +11,15 @@ export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     const syncState = () => {
-      void win.isMaximized().then(setMaximized).catch(() => {});
+      void win
+        .isMaximized()
+        .then((val) => {
+          if (!cancelled) setMaximized(val);
+        })
+        .catch(() => {});
     };
     syncState();
     void win
@@ -21,9 +27,14 @@ export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
         syncState();
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [win]);

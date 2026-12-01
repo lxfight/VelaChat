@@ -391,17 +391,15 @@ fn main() {
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
         .init();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to create tokio runtime");
-
-    let core = rt
-        .block_on(VelaCore::start(CoreConfig::default_desktop()))
+    // Start VelaCore on Tauri's permanent global multi-threaded Tokio runtime so
+    // LocalMediaProxy, OneBotGateway, IrohTransport, and the UiEvent bridge stay alive
+    // for the entire lifetime of the application (never dropped after `.setup()` returns!).
+    let core = tauri::async_runtime::block_on(VelaCore::start(CoreConfig::default_desktop()))
         .expect("failed to start VelaCore");
 
     let state = Arc::new(AppState { core: core.clone() });
     let state_for_close = Arc::clone(&state);
+    let core_for_exit = core.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -435,7 +433,7 @@ fn main() {
             // Stream VelaCore UiEvents directly to the Tauri webview + fire native notifications.
             let mut rx = core.subscribe_events();
             let core_ev = core.clone();
-            rt.spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
@@ -485,6 +483,17 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running VelaChat Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building VelaChat Tauri application")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        core_for_exit.shutdown(),
+                    )
+                    .await;
+                });
+            }
+        });
 }

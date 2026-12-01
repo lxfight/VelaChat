@@ -20,6 +20,7 @@ import {
   subscribeCoreEvents,
   totalBlobBytes,
 } from './api';
+import { EntityRegistry } from './entities';
 import { Titlebar } from './components/Titlebar';
 import { Avatar } from './components/Avatar';
 import { ChatView, type LightboxImageItem } from './components/ChatView';
@@ -131,28 +132,13 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [confirmState, refreshBlobBytes]);
 
-  // Boot: load snapshot & subscribe to live VelaCore events
+  // Boot: subscribe to live VelaCore events BEFORE snapshot so zero startup events are missed
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     (async () => {
-      const snap = await getSnapshot();
-      setProfile(snap.profile);
-      setSettings(snap.settings);
-      setConversations(snap.conversations);
-      setSelectedConvId(snap.conversations[0]?.id || null);
-      setBots(snap.bots);
-      setSelectedBotId(snap.bots[0]?.[0].id || null);
-      setMessagesByConv(snap.messages_by_conv);
-      setMembersByGroup(snap.members_by_group);
-      setReactionsByMsg(snap.reactions_by_msg);
-      setGroupTickets(snap.group_tickets);
-      setMediaBaseUrl(snap.media_base_url);
-      setTransportKind(snap.transport_kind);
-      setNodeId(snap.node_id);
-      setBlobBytes(snap.total_blob_bytes);
-      setReady(true);
-
-      unlisten = await subscribeCoreEvents((ev) => {
+      const fn = await subscribeCoreEvents((ev) => {
+        if (cancelled) return;
         if ('ProfileUpdated' in ev) {
           setProfile(ev.ProfileUpdated as UserProfile);
         } else if ('SettingsUpdated' in ev) {
@@ -270,37 +256,41 @@ export default function App() {
           showToast(p.message, 'error');
         }
       });
+
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+
+      const snap = await getSnapshot();
+      if (cancelled) return;
+      setProfile(snap.profile);
+      setSettings(snap.settings);
+      setConversations(snap.conversations);
+      setSelectedConvId(snap.conversations[0]?.id || null);
+      setBots(snap.bots);
+      setSelectedBotId(snap.bots[0]?.[0].id || null);
+      setMessagesByConv(snap.messages_by_conv);
+      setMembersByGroup(snap.members_by_group);
+      setReactionsByMsg(snap.reactions_by_msg);
+      setGroupTickets(snap.group_tickets);
+      setMediaBaseUrl(snap.media_base_url);
+      setTransportKind(snap.transport_kind);
+      setNodeId(snap.node_id);
+      setBlobBytes(snap.total_blob_bytes);
+      setReady(true);
     })();
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [showToast]);
 
-  // Unified synchronized avatar resolvers (Self / Bot / Group / P2P Member)
-  const avatarForSender = useCallback(
-    (convId: string, senderId: string, kind: ChatMessage['sender_kind']): string | null => {
-      if (profile && senderId === profile.id) return profile.avatar_blob;
-      if (kind === 'bot') {
-        const found = bots.find(([b]) => b.id === senderId)?.[0];
-        if (found) return found.avatar_blob;
-      }
-      const mem = (membersByGroup[convId] || []).find((m) => m.user_id === senderId);
-      return mem?.avatar_blob || null;
-    },
+  // Unified Single-Source-of-Truth EntityRegistry
+  const entities = useMemo(
+    () => new EntityRegistry(profile, bots, membersByGroup),
     [profile, bots, membersByGroup]
-  );
-
-  const avatarForConversation = useCallback(
-    (conv: Conversation): string | null => {
-      if (conv.avatar_blob) return conv.avatar_blob;
-      if (conv.kind === 'private' && conv.id.startsWith('dm:')) {
-        const botId = conv.id.slice(3);
-        const found = bots.find(([b]) => b.id === botId)?.[0];
-        if (found?.avatar_blob) return found.avatar_blob;
-      }
-      return null;
-    },
-    [bots]
   );
 
   const handleSelectConv = useCallback((id: string) => {
@@ -480,18 +470,15 @@ export default function App() {
         {activeNav === 'chat' ? (
           <ChatView
             profile={profile}
+            entities={entities}
             conversations={conversations}
             selectedConvId={selectedConvId}
             onSelectConv={handleSelectConv}
             onJumpToMessageInConv={(cid, mid) => void handleJumpToMessageInConv(cid, mid)}
             onLoadOlderMessages={handleLoadOlderMessages}
             messagesByConv={messagesByConv}
-            membersByGroup={membersByGroup}
             reactionsByMsg={reactionsByMsg}
-            bots={bots}
             mediaBaseUrl={mediaBaseUrl}
-            avatarForSender={avatarForSender}
-            avatarForConversation={avatarForConversation}
             highlightMsgId={highlightMsgId}
             onClearHighlight={() => setHighlightMsgId(null)}
             searchInputRef={searchInputRef}
@@ -536,8 +523,8 @@ export default function App() {
           <HistoryModal
             conversation={currentConv}
             messages={messagesByConv[currentConv.id] || []}
+            entities={entities}
             mediaBaseUrl={mediaBaseUrl}
-            avatarForSender={(sid, kind) => avatarForSender(currentConv.id, sid, kind)}
             onClose={() => setShowHistory(false)}
             onJumpToMessage={(mid) => {
               setShowHistory(false);

@@ -74,6 +74,79 @@ pub struct UserProfile {
     pub online: bool,
 }
 
+/// Explicit tri-state avatar update patch avoiding sentinel empty-string ambiguity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "blob_hash", rename_all = "snake_case")]
+pub enum AvatarPatch {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+impl AvatarPatch {
+    /// Parses a wire/command `Option<String>` where `None` preserves existing,
+    /// `Some("")` clears to default, and `Some(hash)` sets a new blob hash.
+    pub fn from_wire(raw: Option<String>) -> Self {
+        match raw {
+            None => Self::Keep,
+            Some(s) if s.trim().is_empty() => Self::Clear,
+            Some(s) => Self::Set(s),
+        }
+    }
+
+    /// Parses a full entity snapshot `Option<String>` where `None` or `Some("")` clears.
+    pub fn from_snapshot(raw: Option<String>) -> Self {
+        match raw {
+            Some(s) if !s.trim().is_empty() => Self::Set(s),
+            _ => Self::Clear,
+        }
+    }
+}
+
+/// Canonical actor profile synchronization descriptor shared across Human users and Bots.
+/// Keeps `group_members`, DM `conversations`, `id_mappings`, `messages`, and `messages_fts`
+/// atomically consistent whenever an actor's profile changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorProfileSync {
+    pub actor_id: String,
+    pub kind: SenderKind,
+    pub numeric_id: Option<i64>,
+    pub display_name: String,
+    pub previous_name: Option<String>,
+    pub bio: Option<String>,
+    pub avatar: AvatarPatch,
+}
+
+impl ActorProfileSync {
+    pub fn from_user(
+        profile: &UserProfile,
+        previous_name: Option<String>,
+        avatar: AvatarPatch,
+    ) -> Self {
+        Self {
+            actor_id: profile.id.clone(),
+            kind: SenderKind::Human,
+            numeric_id: Some(profile.numeric_id),
+            display_name: profile.nickname.clone(),
+            previous_name,
+            bio: Some(profile.bio.clone()),
+            avatar,
+        }
+    }
+
+    pub fn from_bot(bot: &crate::bot::BotConfig, previous_name: Option<String>) -> Self {
+        Self {
+            actor_id: bot.id.clone(),
+            kind: SenderKind::Bot,
+            numeric_id: Some(bot.numeric_id),
+            display_name: bot.name.clone(),
+            previous_name,
+            bio: Some(bot.bio.clone()),
+            avatar: AvatarPatch::from_snapshot(bot.avatar_blob.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,

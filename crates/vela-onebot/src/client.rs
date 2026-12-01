@@ -43,6 +43,12 @@ struct BotSessionHandle {
     task: JoinHandle<()>,
 }
 
+impl Drop for BotSessionHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Manages reverse WebSocket connections to multiple OneBot v11 platforms (e.g., AstrBot).
 #[derive(Clone)]
 pub struct OneBotGateway {

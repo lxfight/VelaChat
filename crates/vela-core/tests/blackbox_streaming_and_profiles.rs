@@ -232,12 +232,67 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
     .await
     .unwrap();
 
+    // Open DM chat with Bot A first, then update Bot A's name, bio, avatar, and self_id
+    // to verify full entity profile synchronization across DM, group_members, messages, and FTS5.
+    let dm_before = core.open_private_bot_chat(&bot_a.id).await.unwrap();
+    assert_eq!(dm_before.title, "流式助手");
+
+    let avatar_meta = core
+        .import_blob_bytes(b"fake-avatar-png", Some("bot_av.png".into()), Some("image/png".into()))
+        .unwrap();
+
     let mut updated_bot_a = bot_a.clone();
     updated_bot_a.name = "通用助手 Pro".into();
     updated_bot_a.bio = "更新后的 Bot 简介".into();
+    updated_bot_a.avatar_blob = Some(avatar_meta.hash.clone());
+    updated_bot_a.numeric_id = 987654321;
     updated_bot_a.protocol_mode = BotProtocolMode::ReverseWs;
     updated_bot_a.enabled = false;
+    core.upsert_bot(updated_bot_a.clone()).await.unwrap();
+
+    // Verify immediate cross-entity sync (group_members, DM conversation, historical messages + FTS5)
+    let grp_members = core.list_group_members(&group.id).unwrap();
+    let bot_member = grp_members.iter().find(|m| m.user_id == bot_a.id).unwrap();
+    assert_eq!(bot_member.nickname, "通用助手 Pro");
+    assert_eq!(bot_member.card, "通用助手 Pro");
+    assert_eq!(bot_member.numeric_id, 987654321);
+    assert_eq!(bot_member.avatar_blob.as_deref(), Some(avatar_meta.hash.as_str()));
+
+    let dm_after = core
+        .list_conversations()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == dm_before.id)
+        .unwrap();
+    assert_eq!(dm_after.title, "通用助手 Pro");
+    assert_eq!(dm_after.description, "更新后的 Bot 简介");
+    assert_eq!(dm_after.numeric_id, 987654321);
+    assert_eq!(dm_after.avatar_blob.as_deref(), Some(avatar_meta.hash.as_str()));
+
+    let grp_msgs = core.list_messages(&group.id, 50).unwrap();
+    assert!(grp_msgs
+        .iter()
+        .any(|m| m.sender_id == bot_a.id && m.sender_name == "通用助手 Pro"));
+    let fts_by_new_name = core.search_messages("通用助手", Some(&group.id), 10).unwrap();
+    assert!(!fts_by_new_name.is_empty());
+
+    // Also verify clearing Bot avatar syncs cleanly back to None everywhere
+    updated_bot_a.avatar_blob = None;
     core.upsert_bot(updated_bot_a).await.unwrap();
+    let cleared_member = core
+        .list_group_members(&group.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.user_id == bot_a.id)
+        .unwrap();
+    assert_eq!(cleared_member.avatar_blob, None);
+    let cleared_dm = core
+        .list_conversations()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == dm_before.id)
+        .unwrap();
+    assert_eq!(cleared_dm.avatar_blob, None);
 
     let settings = AppSettings {
         theme_mode: "dark".into(),

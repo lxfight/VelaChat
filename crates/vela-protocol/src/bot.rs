@@ -96,6 +96,18 @@ impl BotConfig {
     ) -> Self {
         Self::new_onebot_default(id, numeric_id, name, ws_url, access_token)
     }
+
+    /// Returns `true` if transport/session parameters changed and require restarting
+    /// the OneBot connection. Profile-only edits (`name`, `bio`, `avatar_blob`,
+    /// `stream_enabled`) return `false` so they hot-sync without dropping the socket.
+    pub fn connection_changed(&self, other: &Self) -> bool {
+        self.numeric_id != other.numeric_id
+            || self.protocol_mode != other.protocol_mode
+            || self.ws_url != other.ws_url
+            || self.access_token != other.access_token
+            || self.enabled != other.enabled
+            || self.heartbeat_interval_ms != other.heartbeat_interval_ms
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

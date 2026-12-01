@@ -9,6 +9,7 @@ import {
   formatTimeHMS,
   plainPreview,
 } from '../types';
+import type { EntityRegistry } from '../entities';
 import { openBlobFile, pickSaveFilePath, saveBlobToFile } from '../api';
 import { Avatar } from './Avatar';
 import { MarkdownView } from '../markdown';
@@ -17,8 +18,8 @@ import type { LightboxImageItem } from './ChatView';
 interface HistoryModalProps {
   conversation: Conversation;
   messages: ChatMessage[];
+  entities: EntityRegistry;
   mediaBaseUrl: string;
-  avatarForSender: (senderId: string, kind: ChatMessage['sender_kind']) => string | null;
   onClose: () => void;
   onJumpToMessage: (msgId: string) => void;
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
@@ -46,8 +47,8 @@ function highlightMatch(text: string, q: string): React.ReactNode {
 export function HistoryModal({
   conversation,
   messages,
+  entities,
   mediaBaseUrl,
-  avatarForSender,
   onClose,
   onJumpToMessage,
   onOpenLightbox,
@@ -59,13 +60,21 @@ export function HistoryModal({
   const [dateFilter, setDateFilter] = useState<DateRange>('all');
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
 
+  const resolvedConv = useMemo(
+    () => entities.resolveConversation(conversation),
+    [entities, conversation]
+  );
+
   const senders = useMemo(() => {
     const map = new Map<string, { name: string; kind: ChatMessage['sender_kind'] }>();
     for (const m of messages) {
-      if (!map.has(m.sender_id)) map.set(m.sender_id, { name: m.sender_name, kind: m.sender_kind });
+      if (!map.has(m.sender_id)) {
+        const actor = entities.resolveMessageSender(m);
+        map.set(m.sender_id, { name: actor.displayName, kind: actor.kind });
+      }
     }
     return Array.from(map.entries());
-  }, [messages]);
+  }, [messages, entities]);
 
   const filtered = useMemo(() => {
     const qLow = query.trim().toLowerCase();
@@ -84,14 +93,15 @@ export function HistoryModal({
         if (dateFilter === 'today' && formatDateYMD(m.timestamp) !== todayStr) return false;
         if (dateFilter === 'week' && nowMs - m.timestamp > 7 * 86400 * 1000) return false;
         if (qLow) {
-          const hay = `${m.sender_name} ${plainPreview(m.segments)}`.toLowerCase();
+          const actor = entities.resolveMessageSender(m);
+          const hay = `${actor.displayName} ${actor.nickname} ${plainPreview(m.segments)}`.toLowerCase();
           if (!hay.includes(qLow)) return false;
         }
         return true;
       })
       .slice()
       .reverse();
-  }, [messages, tab, query, senderFilter, dateFilter]);
+  }, [messages, entities, tab, query, senderFilter, dateFilter]);
 
   const grouped = useMemo(() => {
     const groups: { date: string; items: ChatMessage[] }[] = [];
@@ -135,9 +145,10 @@ export function HistoryModal({
   }, [messages, activeMsg]);
 
   const handleExportFiltered = () => {
-    let md = `# 聊天记录导出 · ${conversation.title}\n\n`;
+    let md = `# 聊天记录导出 · ${resolvedConv.title}\n\n`;
     for (const m of filtered.slice().reverse()) {
-      md += `- **${m.sender_name}** (${formatDateYMD(m.timestamp)} ${formatTimeHMS(m.timestamp)}): ${plainPreview(m.segments)}\n`;
+      const actor = entities.resolveMessageSender(m);
+      md += `- **${actor.displayName}** (${formatDateYMD(m.timestamp)} ${formatTimeHMS(m.timestamp)}): ${plainPreview(m.segments)}\n`;
     }
     void navigator.clipboard.writeText(md);
     onToast(`已将当前 ${filtered.length} 条记录导出并复制为 Markdown`, 'success');
@@ -182,7 +193,7 @@ export function HistoryModal({
         style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
       >
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-sm font-semibold truncate">聊天记录管理器 · {conversation.title}</span>
+          <span className="text-sm font-semibold truncate">聊天记录管理器 · {resolvedConv.title}</span>
           <span
             className="px-2 py-0.5 rounded-full text-[10.5px] shrink-0"
             style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-muted)' }}
@@ -304,8 +315,9 @@ export function HistoryModal({
                   {g.date} ({g.items.length})
                 </div>
                 <div className="grid grid-cols-4 gap-2.5">
-                  {g.items.flatMap((m) =>
-                    m.segments
+                  {g.items.flatMap((m) => {
+                    const sender = entities.resolveMessageSender(m);
+                    return m.segments
                       .filter((s): s is Extract<typeof s, { type: 'image' }> => s.type === 'image')
                       .map((seg, si) => {
                         const url = seg.blob_hash ? `${mediaBaseUrl}/media/${seg.blob_hash}` : seg.url || '';
@@ -331,7 +343,7 @@ export function HistoryModal({
                             </div>
                             <div className="px-2 py-1.5 flex items-center justify-between text-[10.5px]">
                               <span className="truncate" style={{ color: 'var(--v-text-sec)' }}>
-                                {m.sender_name}
+                                {sender.displayName}
                               </span>
                               <button
                                 type="button"
@@ -347,8 +359,8 @@ export function HistoryModal({
                             </div>
                           </div>
                         );
-                      })
-                  )}
+                      });
+                  })}
                 </div>
               </div>
             ))
@@ -373,8 +385,9 @@ export function HistoryModal({
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.flatMap((m) =>
-                    m.segments
+                  {filtered.flatMap((m) => {
+                    const sender = entities.resolveMessageSender(m);
+                    return m.segments
                       .filter((s): s is Extract<typeof s, { type: 'file' }> => s.type === 'file')
                       .map((seg, si) => (
                         <tr
@@ -386,7 +399,7 @@ export function HistoryModal({
                           <td className="px-3 py-2.5" style={{ color: 'var(--v-text-muted)' }}>
                             {(seg.size / 1024).toFixed(1)} KB
                           </td>
-                          <td className="px-3 py-2.5">{m.sender_name}</td>
+                          <td className="px-3 py-2.5">{sender.displayName}</td>
                           <td className="px-3 py-2.5" style={{ color: 'var(--v-text-muted)' }}>
                             {formatDateYMD(m.timestamp)} {formatTimeHM(m.timestamp)}
                           </td>
@@ -417,8 +430,8 @@ export function HistoryModal({
                             </button>
                           </td>
                         </tr>
-                      ))
-                  )}
+                      ));
+                  })}
                 </tbody>
               </table>
             </div>
@@ -447,6 +460,7 @@ export function HistoryModal({
                   <div className="space-y-1">
                     {g.items.map((m) => {
                       const active = activeMsg?.id === m.id;
+                      const sender = entities.resolveMessageSender(m);
                       const preview =
                         m.status === 'recalled' ? '[消息已撤回]' : plainPreview(m.segments) || '[消息]';
                       return (
@@ -457,17 +471,17 @@ export function HistoryModal({
                           style={{ background: active ? 'var(--v-surface-active)' : 'transparent' }}
                         >
                           <Avatar
-                            blobHash={avatarForSender(m.sender_id, m.sender_kind)}
+                            blobHash={sender.avatarBlob}
                             mediaBaseUrl={mediaBaseUrl}
-                            seed={m.sender_id}
-                            name={m.sender_name}
+                            seed={sender.id}
+                            name={sender.displayName}
                             size={28}
                           />
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="text-xs font-medium truncate">{m.sender_name}</span>
-                                {m.sender_kind === 'bot' && (
+                                <span className="text-xs font-medium truncate">{sender.displayName}</span>
+                                {sender.kind === 'bot' && (
                                   <span
                                     className="px-1 rounded text-[9px] shrink-0"
                                     style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
@@ -524,6 +538,7 @@ export function HistoryModal({
                 <div className="flex-1 min-h-0 overflow-y-auto vela-scroll p-4 space-y-2.5 text-xs">
                   {contextSlice.map((cm) => {
                     const isTarget = cm.id === activeMsg.id;
+                    const sender = entities.resolveMessageSender(cm);
                     const textBody = cm.segments
                       .map((s) => {
                         if (s.type === 'text') return s.text;
@@ -552,13 +567,13 @@ export function HistoryModal({
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <Avatar
-                              blobHash={avatarForSender(cm.sender_id, cm.sender_kind)}
+                              blobHash={sender.avatarBlob}
                               mediaBaseUrl={mediaBaseUrl}
-                              seed={cm.sender_id}
-                              name={cm.sender_name}
+                              seed={sender.id}
+                              name={sender.displayName}
                               size={20}
                             />
-                            <span className="font-semibold truncate">{cm.sender_name}</span>
+                            <span className="font-semibold truncate">{sender.displayName}</span>
                           </div>
                           <span className="text-[10.5px] shrink-0" style={{ color: 'var(--v-text-muted)' }}>
                             {formatTimeHMS(cm.timestamp)}

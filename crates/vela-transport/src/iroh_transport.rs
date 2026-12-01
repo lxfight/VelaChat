@@ -59,6 +59,12 @@ struct GroupGossipHandle {
     recv_task: JoinHandle<()>,
 }
 
+impl Drop for GroupGossipHandle {
+    fn drop(&mut self) {
+        self.recv_task.abort();
+    }
+}
+
 #[derive(Clone)]
 struct VelaSyncHandler {
     storage: Storage,

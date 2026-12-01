@@ -89,6 +89,12 @@ impl OneBotHttpWsServer {
     }
 }
 
+impl Drop for OneBotHttpWsServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 fn check_auth(
     expected: Option<&str>,
     headers: &HeaderMap,

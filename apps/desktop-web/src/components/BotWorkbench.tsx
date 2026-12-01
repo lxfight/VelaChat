@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Copy, Pause, Play, Search } from 'lucide-react';
 import {
   type BotConfig,
@@ -10,6 +10,7 @@ import {
   formatTimeHMS,
   protocolBadge,
 } from '../types';
+import { BotDraftMapper, type BotEditorDraft } from '../entities';
 import { dispatchCommand } from '../api';
 import { Avatar } from './Avatar';
 import { AvatarCropModal } from './AvatarCropModal';
@@ -29,6 +30,17 @@ interface BotWorkbenchProps {
   onConfirm: (cfg: ConfirmDialogState) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
+
+const EMPTY_DRAFT: BotEditorDraft = {
+  name: '',
+  selfId: '',
+  bio: '',
+  protocolMode: 'reverse_ws',
+  wsUrl: '',
+  accessToken: '',
+  heartbeatMs: '15000',
+  streamEnabled: true,
+};
 
 function prettyJson(raw: string): string {
   try {
@@ -57,14 +69,8 @@ export function BotWorkbench({
   const connState = currentPair?.[1] || null;
 
   const [botSearch, setBotSearch] = useState('');
-  const [name, setName] = useState('');
-  const [selfId, setSelfId] = useState('');
-  const [bio, setBio] = useState('');
-  const [protocol, setProtocol] = useState<BotProtocolMode>('reverse_ws');
-  const [endpoint, setEndpoint] = useState('');
-  const [token, setToken] = useState('');
-  const [heartbeatMs, setHeartbeatMs] = useState('15000');
-  const [streamEnabled, setStreamEnabled] = useState(true);
+  const [draft, setDraft] = useState<BotEditorDraft>(() => (bot ? BotDraftMapper.fromBot(bot) : EMPTY_DRAFT));
+  const [saving, setSaving] = useState(false);
 
   const [showAvatarCrop, setShowAvatarCrop] = useState(false);
   const [logFilter, setLogFilter] = useState<'ALL' | 'outbound' | 'inbound'>('ALL');
@@ -73,70 +79,61 @@ export function BotWorkbench({
   const [frozenLogs, setFrozenLogs] = useState<ProtocolLogEntry[] | null>(null);
   const [expandedLogKey, setExpandedLogKey] = useState<string | null>(null);
 
+  // Only reset form draft when switching to a DIFFERENT bot — never clobber in-progress user edits!
+  const syncedBotIdRef = useRef<string | null>(bot?.id ?? null);
   useEffect(() => {
-    if (!bot) return;
-    setName(bot.name);
-    setSelfId(String(bot.numeric_id));
-    setBio(bot.bio || '');
-    setProtocol(bot.protocol_mode || 'reverse_ws');
-    setEndpoint(bot.ws_url);
-    setToken(bot.access_token || '');
-    setHeartbeatMs(String(bot.heartbeat_interval_ms || 15000));
-    setStreamEnabled(bot.stream_enabled);
-    setExpandedLogKey(null);
-  }, [
-    bot?.id,
-    bot?.name,
-    bot?.numeric_id,
-    bot?.bio,
-    bot?.protocol_mode,
-    bot?.ws_url,
-    bot?.access_token,
-    bot?.heartbeat_interval_ms,
-    bot?.stream_enabled,
-    bot?.avatar_blob,
-    bot?.enabled,
-  ]);
+    if (!bot) {
+      syncedBotIdRef.current = null;
+      setDraft(EMPTY_DRAFT);
+      return;
+    }
+    if (syncedBotIdRef.current !== bot.id) {
+      syncedBotIdRef.current = bot.id;
+      setDraft(BotDraftMapper.fromBot(bot));
+      setExpandedLogKey(null);
+    }
+  }, [bot]);
 
-  const isDirty = useMemo(() => {
-    if (!bot) return false;
-    return (
-      name.trim() !== bot.name ||
-      String(Number(selfId.trim()) || bot.numeric_id) !== String(bot.numeric_id) ||
-      bio.trim() !== (bot.bio || '') ||
-      protocol !== (bot.protocol_mode || 'reverse_ws') ||
-      endpoint.trim() !== bot.ws_url ||
-      (token.trim() || '') !== (bot.access_token || '') ||
-      String(Math.max(3000, Number(heartbeatMs) || 15000)) !== String(bot.heartbeat_interval_ms || 15000) ||
-      streamEnabled !== bot.stream_enabled
-    );
-  }, [bot, name, selfId, bio, protocol, endpoint, token, heartbeatMs, streamEnabled]);
+  const updateDraft = <K extends keyof BotEditorDraft>(key: K, value: BotEditorDraft[K]) => {
+    setDraft((prev) => ({ ...prev, [key]: value }));
+  };
 
-  const handleSave = async () => {
-    if (!bot) return;
+  const isDirty = useMemo(() => (bot ? BotDraftMapper.isDirty(bot, draft) : false), [bot, draft]);
+
+  const commitBotUpdate = async (
+    avatarOverride?: { set: true; value: string | null },
+    successMessage?: string
+  ) => {
+    if (!bot || saving) return;
+    setSaving(true);
     try {
-      const updated: BotConfig = {
-        ...bot,
-        name: name.trim() || bot.name,
-        numeric_id: Number(selfId.trim()) || bot.numeric_id,
-        bio: bio.trim(),
-        protocol_mode: protocol,
-        ws_url: endpoint.trim() || bot.ws_url,
-        access_token: token.trim() ? token.trim() : null,
-        heartbeat_interval_ms: Math.max(3000, Number(heartbeatMs) || 15000),
-        stream_enabled: streamEnabled,
-      };
+      const updated = BotDraftMapper.toBotConfig(bot, draft, avatarOverride);
       await dispatchCommand({ UpsertBot: updated });
-      onToast('Bot 资料与 OneBot v11 协议配置已保存', 'success');
+      // Align draft cleanly with the saved values
+      setDraft(BotDraftMapper.fromBot(updated));
+      onToast(successMessage || 'Bot 资料与 OneBot v11 配置已保存并全界面同步', 'success');
     } catch (err) {
       onToast(`保存配置失败: ${String(err)}`, 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
+  const handleSave = () => void commitBotUpdate();
+
   const handleSaveAvatar = async (hash: string | null) => {
-    if (!bot) return;
-    await dispatchCommand({ UpsertBot: { ...bot, avatar_blob: hash } });
-    onToast(hash ? 'Bot 头像已裁剪并同步更新' : '已恢复 Bot 默认首字头像', 'success');
+    await commitBotUpdate(
+      { set: true, value: hash },
+      hash ? 'Bot 头像与资料已裁剪保存并全界面同步' : '已恢复 Bot 默认首字头像并全界面同步'
+    );
+  };
+
+  const handleProfileEnterKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && isDirty) {
+      e.preventDefault();
+      handleSave();
+    }
   };
 
   const statusMeta = (st: BotConnectionState | null) => {
@@ -304,7 +301,7 @@ export function BotWorkbench({
                   blobHash={bot.avatar_blob}
                   mediaBaseUrl={mediaBaseUrl}
                   seed={bot.id}
-                  name={bot.name}
+                  name={draft.name || bot.name}
                   size={44}
                   editable
                   onClick={() => setShowAvatarCrop(true)}
@@ -312,7 +309,7 @@ export function BotWorkbench({
                 />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="text-[15px] font-semibold truncate">{bot.name}</span>
+                    <span className="text-[15px] font-semibold truncate">{draft.name || bot.name}</span>
                     <span
                       className="px-2 py-0.5 rounded-full text-[10.5px] shrink-0"
                       style={{ background: statusMeta(connState).pillBg, color: statusMeta(connState).pillFg }}
@@ -321,7 +318,7 @@ export function BotWorkbench({
                     </span>
                   </div>
                   <div className="text-[11.5px] truncate mt-0.5" style={{ color: 'var(--v-text-muted)' }}>
-                    OneBot v11 · self_id: {bot.numeric_id} · {bot.bio || '点击下方直接编辑 Bot 资料与协议配置'}
+                    OneBot v11 · self_id: {draft.selfId || bot.numeric_id} · {draft.bio || '编辑下方资料后回车或点击「保存修改」即刻同步'}
                   </div>
                 </div>
               </div>
@@ -348,8 +345,9 @@ export function BotWorkbench({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handleSave()}
-                  className="relative px-3.5 py-1.5 rounded-lg font-medium cursor-pointer hover:opacity-90 transition"
+                  disabled={saving}
+                  onClick={handleSave}
+                  className="relative px-3.5 py-1.5 rounded-lg font-medium cursor-pointer hover:opacity-90 transition disabled:opacity-50"
                   style={{
                     background: isDirty ? 'var(--v-accent)' : 'var(--v-accent-soft)',
                     color: isDirty ? '#ffffff' : 'var(--v-accent-text)',
@@ -358,7 +356,7 @@ export function BotWorkbench({
                   {isDirty && (
                     <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-400 border-2 border-white" />
                   )}
-                  {isDirty ? '保存修改' : '保存配置'}
+                  {saving ? '保存中...' : isDirty ? '保存修改' : '保存配置'}
                 </button>
                 <button
                   type="button"
@@ -398,14 +396,26 @@ export function BotWorkbench({
               >
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-[13px]">Bot 个人资料</span>
-                  <button
-                    type="button"
-                    onClick={() => setShowAvatarCrop(true)}
-                    className="text-[11.5px] cursor-pointer hover:underline"
-                    style={{ color: 'var(--v-accent-text)' }}
-                  >
-                    自定义裁剪头像
-                  </button>
+                  <div className="flex items-center gap-3">
+                    {isDirty && (
+                      <button
+                        type="button"
+                        onClick={handleSave}
+                        className="text-[11.5px] font-medium cursor-pointer hover:underline"
+                        style={{ color: '#10b981' }}
+                      >
+                        立即应用资料
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowAvatarCrop(true)}
+                      className="text-[11.5px] cursor-pointer hover:underline"
+                      style={{ color: 'var(--v-accent-text)' }}
+                    >
+                      自定义裁剪头像
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5">
@@ -414,8 +424,9 @@ export function BotWorkbench({
                       显示名称
                     </label>
                     <input
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
+                      value={draft.name}
+                      onChange={(e) => updateDraft('name', e.target.value)}
+                      onKeyDown={handleProfileEnterKey}
                       className="w-full h-8 px-2.5 rounded-lg outline-none select-text"
                       style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
                     />
@@ -425,8 +436,9 @@ export function BotWorkbench({
                       OneBot self_id
                     </label>
                     <input
-                      value={selfId}
-                      onChange={(e) => setSelfId(e.target.value)}
+                      value={draft.selfId}
+                      onChange={(e) => updateDraft('selfId', e.target.value)}
+                      onKeyDown={handleProfileEnterKey}
                       className="w-full h-8 px-2.5 rounded-lg outline-none font-mono select-text"
                       style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
                     />
@@ -438,8 +450,9 @@ export function BotWorkbench({
                     Bot 简介 / 备注
                   </label>
                   <input
-                    value={bio}
-                    onChange={(e) => setBio(e.target.value)}
+                    value={draft.bio}
+                    onChange={(e) => updateDraft('bio', e.target.value)}
+                    onKeyDown={handleProfileEnterKey}
                     placeholder="简介与用途说明..."
                     className="w-full h-8 px-2.5 rounded-lg outline-none select-text"
                     style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
@@ -494,8 +507,8 @@ export function BotWorkbench({
                       接入协议模式
                     </label>
                     <select
-                      value={protocol}
-                      onChange={(e) => setProtocol(e.target.value as BotProtocolMode)}
+                      value={draft.protocolMode}
+                      onChange={(e) => updateDraft('protocolMode', e.target.value as BotProtocolMode)}
                       className="w-full h-8 px-2 rounded-lg outline-none"
                       style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
                     >
@@ -509,8 +522,9 @@ export function BotWorkbench({
                       地址 / 本地监听端口
                     </label>
                     <input
-                      value={endpoint}
-                      onChange={(e) => setEndpoint(e.target.value)}
+                      value={draft.wsUrl}
+                      onChange={(e) => updateDraft('wsUrl', e.target.value)}
+                      onKeyDown={handleProfileEnterKey}
                       className="w-full h-8 px-2.5 rounded-lg outline-none font-mono select-text"
                       style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
                     />
@@ -523,8 +537,9 @@ export function BotWorkbench({
                       Access Token（可选）
                     </label>
                     <input
-                      value={token}
-                      onChange={(e) => setToken(e.target.value)}
+                      value={draft.accessToken}
+                      onChange={(e) => updateDraft('accessToken', e.target.value)}
+                      onKeyDown={handleProfileEnterKey}
                       placeholder="留空表示无鉴权"
                       className="w-full h-8 px-2.5 rounded-lg outline-none select-text"
                       style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
@@ -538,8 +553,9 @@ export function BotWorkbench({
                       type="number"
                       min={3000}
                       step={1000}
-                      value={heartbeatMs}
-                      onChange={(e) => setHeartbeatMs(e.target.value)}
+                      value={draft.heartbeatMs}
+                      onChange={(e) => updateDraft('heartbeatMs', e.target.value)}
+                      onKeyDown={handleProfileEnterKey}
                       className="w-full h-8 px-2.5 rounded-lg outline-none font-mono select-text"
                       style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
                     />
@@ -550,8 +566,8 @@ export function BotWorkbench({
                   <label className="flex items-center gap-1.5 cursor-pointer shrink-0" style={{ color: 'var(--v-text-sec)' }}>
                     <input
                       type="checkbox"
-                      checked={streamEnabled}
-                      onChange={(e) => setStreamEnabled(e.target.checked)}
+                      checked={draft.streamEnabled}
+                      onChange={(e) => updateDraft('streamEnabled', e.target.checked)}
                       className="accent-[#0099ff]"
                     />
                     启用流式输出扩展
@@ -725,11 +741,11 @@ export function BotWorkbench({
 
       {showAvatarCrop && bot && (
         <AvatarCropModal
-          title={`裁剪 Bot 头像 · ${bot.name}`}
+          title={`裁剪 Bot 头像 · ${draft.name || bot.name}`}
           currentBlobHash={bot.avatar_blob}
           mediaBaseUrl={mediaBaseUrl}
           seed={bot.id}
-          name={bot.name}
+          name={draft.name || bot.name}
           onSave={handleSaveAvatar}
           onClose={() => setShowAvatarCrop(false)}
           onToast={onToast}

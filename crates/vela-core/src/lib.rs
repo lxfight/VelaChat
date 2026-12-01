@@ -12,9 +12,9 @@ use vela_onebot::{
     parse_forward_nodes, parse_onebot_message, to_onebot_segments,
 };
 use vela_protocol::{
-    AppCommand, AppSettings, BotConfig, BotConnectionState, ChatMessage, Conversation,
-    ConversationKind, GovernanceAction, GroupInviteTicket, GroupMember, GroupMode,
-    GroupModerationState, IdentityBackup, LocalKeypair, MemberRole, MessageReaction,
+    ActorProfileSync, AppCommand, AppSettings, AvatarPatch, BotConfig, BotConnectionState,
+    ChatMessage, Conversation, ConversationKind, GovernanceAction, GroupInviteTicket, GroupMember,
+    GroupMode, GroupModerationState, IdentityBackup, LocalKeypair, MemberRole, MessageReaction,
     MessageSegment, MessageStatus, OneBotServerConfig, ProtocolLogEntry, SenderKind, UiEvent,
     UserPresence, UserProfile, WireEnvelope,
 };
@@ -84,8 +84,16 @@ impl VelaCore {
         let transport: Arc<dyn ImTransport> = match &config.transport {
             TransportMode::LocalOnly => Arc::new(LocalTransport::new()),
             TransportMode::Iroh(iroh_cfg) => {
-                match IrohTransport::start(keypair.clone(), storage.clone(), iroh_cfg.clone()).await
-                {
+                let mut effective_cfg = iroh_cfg.clone();
+                if matches!(effective_cfg.relay_mode, IrohRelayConfig::Default) {
+                    if let Ok(saved) = storage.load_settings() {
+                        let custom = saved.custom_relay_url.trim();
+                        if !custom.is_empty() {
+                            effective_cfg.relay_mode = IrohRelayConfig::Custom(custom.to_string());
+                        }
+                    }
+                }
+                match IrohTransport::start(keypair.clone(), storage.clone(), effective_cfg).await {
                     Ok(t) => Arc::new(t),
                     Err(err) => {
                         tracing::error!(
@@ -618,6 +626,39 @@ impl VelaCore {
         Ok(())
     }
 
+    async fn broadcast_actor_sync(&self, sync: &ActorProfileSync) {
+        if let Ok(report) = self.inner.storage.sync_actor_profile(sync) {
+            let self_addr = self.inner.transport.export_self_addr().ok().flatten();
+            for gid in report.affected_group_ids {
+                if let Ok(members) = self.inner.storage.list_group_members(&gid) {
+                    if let Some(member) =
+                        members.iter().find(|m| m.user_id == sync.actor_id).cloned()
+                    {
+                        let _ = self
+                            .inner
+                            .transport
+                            .publish(
+                                &gid,
+                                WireEnvelope::MemberAnnounce {
+                                    group_id: gid.clone(),
+                                    member,
+                                    peer_addr: self_addr.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    self.emit(UiEvent::GroupMembersUpdated {
+                        group_id: gid,
+                        members,
+                    });
+                }
+            }
+            if let Some(dm) = report.updated_dm_conversation {
+                self.emit(UiEvent::ConversationUpdated(dm));
+            }
+        }
+    }
+
     pub async fn update_profile(
         &self,
         nickname: String,
@@ -625,7 +666,8 @@ impl VelaCore {
         presence: UserPresence,
         avatar_blob: Option<String>,
     ) -> Result<UserProfile> {
-        let clear_avatar = avatar_blob.as_deref() == Some("");
+        let previous_name = Some(self.profile().nickname);
+        let avatar_patch = AvatarPatch::from_wire(avatar_blob.clone());
         let updated = self.inner.storage.update_profile(
             &nickname,
             &bio,
@@ -638,41 +680,8 @@ impl VelaCore {
         }
         self.emit(UiEvent::ProfileUpdated(updated.clone()));
 
-        let member_av = if clear_avatar {
-            Some("")
-        } else {
-            updated.avatar_blob.as_deref()
-        };
-        if let Ok(affected_groups) = self.inner.storage.update_member_profile_everywhere(
-            &updated.id,
-            &updated.nickname,
-            member_av,
-        ) {
-            let self_addr = self.inner.transport.export_self_addr().ok().flatten();
-            for gid in affected_groups {
-                if let Ok(members) = self.inner.storage.list_group_members(&gid) {
-                    if let Some(my_member) = members.iter().find(|m| m.user_id == updated.id).cloned()
-                    {
-                        let _ = self
-                            .inner
-                            .transport
-                            .publish(
-                                &gid,
-                                WireEnvelope::MemberAnnounce {
-                                    group_id: gid.clone(),
-                                    member: my_member,
-                                    peer_addr: self_addr.clone(),
-                                },
-                            )
-                            .await;
-                    }
-                    self.emit(UiEvent::GroupMembersUpdated {
-                        group_id: gid,
-                        members,
-                    });
-                }
-            }
-        }
+        let sync = ActorProfileSync::from_user(&updated, previous_name, avatar_patch);
+        self.broadcast_actor_sync(&sync).await;
         Ok(updated)
     }
 
@@ -1237,6 +1246,17 @@ impl VelaCore {
             .ok_or_else(|| anyhow!("bot {bot_id} not found"))?;
         let conv_id = format!("dm:{bot_id}");
         if let Some(existing) = self.inner.storage.get_conversation(&conv_id)? {
+            let drifted = existing.title != bot.name
+                || existing.description != bot.bio
+                || existing.avatar_blob != bot.avatar_blob
+                || existing.numeric_id != bot.numeric_id;
+            if drifted {
+                let sync = ActorProfileSync::from_bot(&bot, Some(existing.title.clone()));
+                self.broadcast_actor_sync(&sync).await;
+                if let Some(fresh) = self.inner.storage.get_conversation(&conv_id)? {
+                    return Ok(fresh);
+                }
+            }
             return Ok(existing);
         }
         let now = Utc::now().timestamp_millis();
@@ -1318,12 +1338,23 @@ impl VelaCore {
         if bot.id.trim().is_empty() {
             bot.id = format!("bot-{}", Uuid::now_v7());
         }
+        let prev_bot = self.inner.storage.get_bot(&bot.id)?;
         if bot.numeric_id <= 0 {
             bot.numeric_id = self.inner.storage.resolve_numeric_id("user", &bot.id)?;
         } else {
-            let _ = self.inner.storage.resolve_numeric_id("user", &bot.id);
+            let bots = self.inner.storage.list_bots()?;
+            if let Some(other) = bots
+                .iter()
+                .find(|b| b.id != bot.id && b.numeric_id == bot.numeric_id)
+            {
+                return Err(anyhow!(
+                    "OneBot self_id {} 已被端点「{}」占用，请使用不同的数字 ID",
+                    bot.numeric_id,
+                    other.name
+                ));
+            }
         }
-        if bot.avatar_blob.as_deref() == Some("") {
+        if bot.avatar_blob.as_deref().map(|s| s.trim().is_empty()).unwrap_or(false) {
             bot.avatar_blob = None;
         }
         self.inner.storage.upsert_bot(&bot)?;
@@ -1333,52 +1364,23 @@ impl VelaCore {
                 .entry(bot.id.clone())
                 .or_insert(BotConnectionState::Disconnected);
         }
-        // Sync updated bot display name/avatar to group member lists and DM conversation.
-        let sync_avatar = bot.avatar_blob.as_deref().or(Some(""));
-        if let Ok(affected_groups) = self.inner.storage.update_member_profile_everywhere(
-            &bot.id,
-            &bot.name,
-            sync_avatar,
-        ) {
-            let self_addr = self.inner.transport.export_self_addr().ok().flatten();
-            for gid in affected_groups {
-                if let Ok(members) = self.inner.storage.list_group_members(&gid) {
-                    if let Some(bm) = members.iter().find(|m| m.user_id == bot.id).cloned() {
-                        let _ = self
-                            .inner
-                            .transport
-                            .publish(
-                                &gid,
-                                WireEnvelope::MemberAnnounce {
-                                    group_id: gid.clone(),
-                                    member: bm,
-                                    peer_addr: self_addr.clone(),
-                                },
-                            )
-                            .await;
-                    }
-                    self.emit(UiEvent::GroupMembersUpdated {
-                        group_id: gid,
-                        members,
-                    });
-                }
-            }
-        }
-        let dm_id = format!("dm:{}", bot.id);
-        if let Ok(Some(updated_dm)) = self.inner.storage.update_group_info(
-            &dm_id,
-            Some(&bot.name),
-            Some(&bot.bio),
-            None,
-            sync_avatar,
-        ) {
-            self.emit(UiEvent::ConversationUpdated(updated_dm));
-        }
+
+        // Atomically sync Bot's profile (name, bio, avatar, numeric_id) across group members,
+        // DM conversations, id_mappings, historical messages + FTS5, and P2P peers.
+        let sync = ActorProfileSync::from_bot(&bot, prev_bot.as_ref().map(|p| p.name.clone()));
+        self.broadcast_actor_sync(&sync).await;
 
         self.emit(UiEvent::BotConfigUpdated(bot.clone()));
 
-        if let Some(gw) = self.gateway() {
-            gw.start_or_restart_bot(bot.clone()).await;
+        // Only restart the OneBot socket session when transport/connection parameters actually changed.
+        let needs_reconnect = prev_bot
+            .as_ref()
+            .map(|prev| prev.connection_changed(&bot))
+            .unwrap_or(true);
+        if needs_reconnect {
+            if let Some(gw) = self.gateway() {
+                gw.start_or_restart_bot(bot.clone()).await;
+            }
         }
         Ok(bot)
     }
@@ -2394,7 +2396,15 @@ impl VelaCore {
         let core = self.clone();
         let mut rx = self.inner.transport.subscribe_inbound();
         tokio::spawn(async move {
-            while let Ok(packet) = rx.recv().await {
+            loop {
+                let packet = match rx.recv().await {
+                    Ok(p) => p,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "P2P inbound broadcast lagged; continuing");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 match packet.envelope {
                     WireEnvelope::Message(mut msg) => {
                         // Enforce group moderation (drop messages from kicked or currently muted members).
