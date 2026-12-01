@@ -1,0 +1,24 @@
+[package]
+name = "vela-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vela-protocol.workspace = true
+vela-storage.workspace = true
+vela-transport.workspace = true
+vela-onebot.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true
+futures-util.workspace = true

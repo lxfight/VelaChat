@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vela-protocol",
+    "crates/vela-storage",
+    "crates/vela-transport",
+    "crates/vela-onebot",
+    "crates/vela-core",
+    "crates/vela-desktop",
+    "crates/vela-headless",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+vela-protocol = { path = "crates/vela-protocol" }
+vela-storage = { path = "crates/vela-storage" }
+vela-transport = { path = "crates/vela-transport" }
+vela-onebot = { path = "crates/vela-onebot" }
+vela-core = { path = "crates/vela-core" }
+
+# Async & networking
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "url"] }
+axum = "0.8"
+
+# Serialization & data
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+hex = "0.4"
+toml = "0.8"
+
+# Crypto & hashing
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+blake3 = "1"
+
+# Storage
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "6"
+
+# Error & logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# UI
+gpui = "0.2.2"

@@ -1,0 +1,337 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use vela_protocol::{
+    BotConfig, BotConnectionState, ChatMessage, Conversation, ConversationKind, MemberRole,
+    ProtocolDirection, ProtocolLogEntry,
+};
+
+use crate::codec::to_onebot_segments;
+
+#[derive(Debug, Deserialize)]
+pub struct OneBotApiRequest {
+    pub action: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub echo: Option<Value>,
+}
+
+pub trait OneBotCallbacks: Send + Sync + 'static {
+    fn on_status_changed(&self, bot_id: String, state: BotConnectionState);
+    fn on_protocol_log(&self, entry: ProtocolLogEntry);
+    fn on_api_request(
+        &self,
+        bot_id: String,
+        req: OneBotApiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>;
+}
+
+struct BotSessionHandle {
+    outbound_tx: mpsc::UnboundedSender<String>,
+    task: JoinHandle<()>,
+}
+
+/// Manages reverse WebSocket connections to multiple OneBot v11 platforms (e.g., AstrBot).
+#[derive(Clone)]
+pub struct OneBotGateway {
+    sessions: Arc<Mutex<HashMap<String, BotSessionHandle>>>,
+    callbacks: Arc<dyn OneBotCallbacks>,
+    media_base_url: Option<String>,
+}
+
+impl OneBotGateway {
+    pub fn new(callbacks: Arc<dyn OneBotCallbacks>, media_base_url: Option<String>) -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            callbacks,
+            media_base_url,
+        }
+    }
+
+    pub fn media_base_url(&self) -> Option<&str> {
+        self.media_base_url.as_deref()
+    }
+
+    pub async fn start_or_restart_bot(&self, config: BotConfig) {
+        self.stop_bot(&config.id).await;
+        if !config.enabled {
+            self.callbacks
+                .on_status_changed(config.id.clone(), BotConnectionState::Disconnected);
+            return;
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let callbacks = Arc::clone(&self.callbacks);
+        let bot_id = config.id.clone();
+
+        let task = tokio::spawn(async move {
+            run_reverse_ws_loop(config, rx, callbacks).await;
+        });
+
+        let mut guard = self.sessions.lock().await;
+        guard.insert(
+            bot_id,
+            BotSessionHandle {
+                outbound_tx: tx,
+                task,
+            },
+        );
+    }
+
+    pub async fn stop_bot(&self, bot_id: &str) {
+        let mut guard = self.sessions.lock().await;
+        if let Some(handle) = guard.remove(bot_id) {
+            handle.task.abort();
+        }
+        self.callbacks
+            .on_status_changed(bot_id.to_string(), BotConnectionState::Disconnected);
+    }
+
+    pub async fn stop_all(&self) {
+        let mut guard = self.sessions.lock().await;
+        for (_, handle) in guard.drain() {
+            handle.task.abort();
+        }
+    }
+
+    pub async fn push_message_event(
+        &self,
+        bot: &BotConfig,
+        conversation: &Conversation,
+        msg: &ChatMessage,
+        sender_card: Option<&str>,
+        sender_role: MemberRole,
+    ) {
+        let (ob_segments, raw_message) =
+            to_onebot_segments(&msg.segments, self.media_base_url.as_deref());
+        let time_secs = msg.timestamp / 1000;
+
+        let event = match conversation.kind {
+            ConversationKind::Private => json!({
+                "time": time_secs,
+                "self_id": bot.numeric_id,
+                "post_type": "message",
+                "message_type": "private",
+                "sub_type": "friend",
+                "message_id": msg.numeric_id,
+                "user_id": msg.sender_numeric_id,
+                "message": ob_segments,
+                "raw_message": raw_message,
+                "font": 0,
+                "sender": {
+                    "user_id": msg.sender_numeric_id,
+                    "nickname": msg.sender_name,
+                    "sex": "unknown",
+                    "age": 0
+                }
+            }),
+            ConversationKind::Group => json!({
+                "time": time_secs,
+                "self_id": bot.numeric_id,
+                "post_type": "message",
+                "message_type": "group",
+                "sub_type": "normal",
+                "message_id": msg.numeric_id,
+                "group_id": conversation.numeric_id,
+                "user_id": msg.sender_numeric_id,
+                "anonymous": Value::Null,
+                "message": ob_segments,
+                "raw_message": raw_message,
+                "font": 0,
+                "sender": {
+                    "user_id": msg.sender_numeric_id,
+                    "nickname": msg.sender_name,
+                    "card": sender_card.unwrap_or(&msg.sender_name),
+                    "sex": "unknown",
+                    "age": 0,
+                    "area": "",
+                    "level": "1",
+                    "role": sender_role.as_onebot_str(),
+                    "title": ""
+                }
+            }),
+        };
+
+        let payload = event.to_string();
+        let guard = self.sessions.lock().await;
+        if let Some(handle) = guard.get(&bot.id) {
+            let _ = handle.outbound_tx.send(payload);
+        }
+    }
+}
+
+async fn run_reverse_ws_loop(
+    config: BotConfig,
+    mut outbound_rx: mpsc::UnboundedReceiver<String>,
+    callbacks: Arc<dyn OneBotCallbacks>,
+) {
+    let mut backoff_ms: u64 = 1000;
+
+    loop {
+        callbacks.on_status_changed(config.id.clone(), BotConnectionState::Connecting);
+
+        let req = match build_ws_request(&config) {
+            Ok(r) => r,
+            Err(err) => {
+                callbacks.on_status_changed(config.id.clone(), BotConnectionState::Error(err));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(30_000);
+                continue;
+            }
+        };
+
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((ws_stream, _)) => {
+                backoff_ms = 1000;
+                callbacks.on_status_changed(config.id.clone(), BotConnectionState::Connected);
+                tracing::info!(bot_id = %config.id, url = %config.ws_url, "OneBot reverse WS connected");
+
+                let (mut sink, mut stream) = ws_stream.split();
+
+                // Send OneBot v11 lifecycle connect event immediately.
+                let lifecycle = json!({
+                    "time": Utc::now().timestamp(),
+                    "self_id": config.numeric_id,
+                    "post_type": "meta_event",
+                    "meta_event_type": "lifecycle",
+                    "sub_type": "connect"
+                })
+                .to_string();
+                log_frame(&callbacks, &config.id, ProtocolDirection::Outbound, &lifecycle);
+                if sink.send(WsMessage::Text(lifecycle.into())).await.is_err() {
+                    continue;
+                }
+
+                let hb_ms = config.heartbeat_interval_ms.max(3000);
+                let mut heartbeat = tokio::time::interval(Duration::from_millis(hb_ms));
+                heartbeat.tick().await; // skip immediate first tick
+
+                loop {
+                    tokio::select! {
+                        maybe_out = outbound_rx.recv() => {
+                            match maybe_out {
+                                Some(payload) => {
+                                    log_frame(&callbacks, &config.id, ProtocolDirection::Outbound, &payload);
+                                    if sink.send(WsMessage::Text(payload.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => return,
+                            }
+                        }
+                        _ = heartbeat.tick() => {
+                            let hb = json!({
+                                "time": Utc::now().timestamp(),
+                                "self_id": config.numeric_id,
+                                "post_type": "meta_event",
+                                "meta_event_type": "heartbeat",
+                                "status": { "online": true, "good": true },
+                                "interval": hb_ms
+                            }).to_string();
+                            if sink.send(WsMessage::Text(hb.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe_in = stream.next() => {
+                            match maybe_in {
+                                Some(Ok(WsMessage::Text(text))) => {
+                                    let raw = text.to_string();
+                                    log_frame(&callbacks, &config.id, ProtocolDirection::Inbound, &raw);
+                                    match serde_json::from_str::<OneBotApiRequest>(&raw) {
+                                        Ok(api_req) => {
+                                            let response = callbacks.on_api_request(config.id.clone(), api_req).await;
+                                            let resp_text = response.to_string();
+                                            log_frame(&callbacks, &config.id, ProtocolDirection::Outbound, &resp_text);
+                                            if sink.send(WsMessage::Text(resp_text.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(bot_id = %config.id, "invalid OneBot API request: {err}");
+                                        }
+                                    }
+                                }
+                                Some(Ok(WsMessage::Ping(payload))) => {
+                                    if sink.send(WsMessage::Pong(payload)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(WsMessage::Close(_))) | None => break,
+                                Some(Err(err)) => {
+                                    tracing::warn!(bot_id = %config.id, "OneBot WS error: {err}");
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                callbacks.on_status_changed(config.id.clone(), BotConnectionState::Disconnected);
+            }
+            Err(err) => {
+                callbacks.on_status_changed(
+                    config.id.clone(),
+                    BotConnectionState::Error(err.to_string()),
+                );
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms * 2).min(30_000);
+    }
+}
+
+fn build_ws_request(
+    config: &BotConfig,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    let mut req = config
+        .ws_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| format!("invalid ws url: {e}"))?;
+    let headers = req.headers_mut();
+    headers.insert(
+        "X-Self-ID",
+        HeaderValue::from_str(&config.numeric_id.to_string())
+            .map_err(|e| format!("invalid self id header: {e}"))?,
+    );
+    headers.insert("X-Client-Role", HeaderValue::from_static("Universal"));
+    if let Some(token) = config
+        .access_token
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+    {
+        let auth = format!("Bearer {}", token.trim());
+        headers.insert(
+            "Authorization",
+            HeaderValue::from_str(&auth).map_err(|e| format!("invalid token header: {e}"))?,
+        );
+    }
+    Ok(req)
+}
+
+fn log_frame(
+    callbacks: &Arc<dyn OneBotCallbacks>,
+    bot_id: &str,
+    direction: ProtocolDirection,
+    payload: &str,
+) {
+    callbacks.on_protocol_log(ProtocolLogEntry {
+        timestamp: Utc::now().timestamp_millis(),
+        bot_id: bot_id.to_string(),
+        direction,
+        payload: payload.to_string(),
+    });
+}

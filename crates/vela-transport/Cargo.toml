@@ -1,0 +1,11 @@
+[package]
+name = "vela-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vela-protocol.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+thiserror.workspace = true

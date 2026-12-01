@@ -1,0 +1,194 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderKind {
+    Human,
+    Bot,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationKind {
+    Private,
+    Group,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMode {
+    Local,
+    P2p,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+impl MemberRole {
+    pub fn as_onebot_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: String,
+    pub numeric_id: i64,
+    pub nickname: String,
+    pub avatar_blob: Option<String>,
+    pub kind: SenderKind,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub numeric_id: i64,
+    pub kind: ConversationKind,
+    pub title: String,
+    pub announcement: String,
+    pub group_mode: GroupMode,
+    pub pinned: bool,
+    pub muted: bool,
+    pub unread_count: u32,
+    pub has_mention: bool,
+    pub last_message_preview: String,
+    pub last_message_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub group_id: String,
+    pub user_id: String,
+    pub numeric_id: i64,
+    pub nickname: String,
+    pub card: String,
+    pub kind: SenderKind,
+    pub role: MemberRole,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageSegment {
+    Text {
+        text: String,
+    },
+    At {
+        target_id: String,
+        target_numeric_id: Option<i64>,
+        display: Option<String>,
+        is_all: bool,
+    },
+    Reply {
+        message_id: String,
+        numeric_id: Option<i32>,
+    },
+    Image {
+        blob_hash: Option<String>,
+        url: Option<String>,
+        filename: Option<String>,
+        mime: Option<String>,
+    },
+    File {
+        blob_hash: Option<String>,
+        filename: String,
+        size: u64,
+    },
+    Face {
+        id: String,
+    },
+    Poke {
+        target_id: Option<String>,
+    },
+    Raw {
+        kind: String,
+        data: Value,
+    },
+}
+
+impl MessageSegment {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    pub fn plain_preview(segments: &[MessageSegment]) -> String {
+        let mut out = String::new();
+        for seg in segments {
+            match seg {
+                Self::Text { text } => out.push_str(text),
+                Self::At {
+                    display,
+                    target_id,
+                    is_all,
+                    ..
+                } => {
+                    if *is_all {
+                        out.push_str("@全体成员 ");
+                    } else {
+                        out.push('@');
+                        out.push_str(display.as_deref().unwrap_or(target_id));
+                        out.push(' ');
+                    }
+                }
+                Self::Reply { .. } => out.push_str("[回复] "),
+                Self::Image { .. } => out.push_str("[图片]"),
+                Self::File { filename, .. } => {
+                    out.push_str("[文件:");
+                    out.push_str(filename);
+                    out.push(']');
+                }
+                Self::Face { id } => {
+                    out.push_str("[表情:");
+                    out.push_str(id);
+                    out.push(']');
+                }
+                Self::Poke { .. } => out.push_str("[戳一戳]"),
+                Self::Raw { kind, .. } => {
+                    out.push('[');
+                    out.push_str(kind);
+                    out.push(']');
+                }
+            }
+        }
+        out.trim().to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    Sending,
+    Sent,
+    Failed,
+    Recalled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub numeric_id: i32,
+    pub conversation_id: String,
+    pub sender_id: String,
+    pub sender_numeric_id: i64,
+    pub sender_name: String,
+    pub sender_kind: SenderKind,
+    pub segments: Vec<MessageSegment>,
+    pub status: MessageStatus,
+    pub hop_count: u8,
+    pub origin_bot_id: Option<String>,
+    pub timestamp: i64,
+    pub signature: Option<String>,
+}
