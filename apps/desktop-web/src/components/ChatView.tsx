@@ -6,6 +6,8 @@ import {
   Image as ImageIcon,
   Link2,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pin,
   Plus,
   Search,
@@ -44,6 +46,9 @@ import {
 } from '../api';
 import { Avatar } from './Avatar';
 import { MessageBubble } from './MessageBubble';
+import { SplitHandle } from './SplitHandle';
+import { LAYOUT_LIMITS, type PanelLayoutState } from '../hooks/usePanelLayout';
+import { useBooleanPresence } from '../hooks/usePresence';
 import type { ConfirmDialogState } from './ConfirmModal';
 
 const EMOJIS = [
@@ -83,6 +88,12 @@ interface ChatViewProps {
   highlightMsgId: string | null;
   onClearHighlight: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
+  sidebarWidth: number;
+  sidebarCompact: boolean;
+  drawerWidth: number;
+  drawerOpen: boolean;
+  isNarrowWindow: boolean;
+  onUpdateLayout: (patch: Partial<PanelLayoutState>) => void;
   onOpenModal: (kind: 'create-group' | 'join-ticket' | 'add-bot' | 'p2p-ticket' | 'edit-group' | 'invite-bot') => void;
   onOpenHistory: () => void;
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
@@ -134,6 +145,12 @@ export function ChatView({
   highlightMsgId,
   onClearHighlight,
   searchInputRef,
+  sidebarWidth,
+  sidebarCompact,
+  drawerWidth,
+  drawerOpen,
+  isNarrowWindow,
+  onUpdateLayout,
   onOpenModal,
   onOpenHistory,
   onOpenLightbox,
@@ -144,7 +161,6 @@ export function ChatView({
   const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>('all');
   const [ftsHits, setFtsHits] = useState<ChatMessage[]>([]);
   const [showPlusMenu, setShowPlusMenu] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(true);
   const [memberSearch, setMemberSearch] = useState('');
   const [showEmoji, setShowEmoji] = useState(false);
   const [memberPopoverUserId, setMemberPopoverUserId] = useState<string | null>(null);
@@ -163,12 +179,19 @@ export function ChatView({
   const [mentionIdx, setMentionIdx] = useState(0);
   const [slashIdx, setSlashIdx] = useState(0);
   const [draggingOver, setDraggingOver] = useState(false);
+  const [recentNewMsgIds, setRecentNewMsgIds] = useState<Set<string>>(() => new Set());
 
   const streamRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const nearBottomRef = useRef(true);
   const prevConvIdRef = useRef<string | null>(null);
   const prevMsgCountRef = useRef<number>(0);
+  const seenMsgIdsByConvRef = useRef<Record<string, Set<string>>>({});
+  const sidebarDragStartRef = useRef<number>(sidebarWidth);
+  const drawerDragStartRef = useRef<number>(drawerWidth);
+
+  const scrollPillPresence = useBooleanPresence(showScrollPill, 140);
+  const overlayDrawerPresence = useBooleanPresence(Boolean(isNarrowWindow && drawerOpen), 160);
 
   const currentConv = useMemo(
     () => conversations.find((c) => c.id === selectedConvId) || conversations[0] || null,
@@ -294,11 +317,46 @@ export function ChatView({
     return () => clearTimeout(timer);
   }, [sidebarQuery]);
 
-  // Auto scroll when new message or streaming update arrives (if near bottom), else increment unread counter
+  // Auto scroll when new message or streaming update arrives (if near bottom),
+  // and mark ONLY newly appended live tail messages for spring entrance (never historical loads).
   useEffect(() => {
+    const convId = currentConv?.id;
     const prevCount = prevMsgCountRef.current;
     const curCount = currentMessages.length;
     prevMsgCountRef.current = curCount;
+
+    if (convId) {
+      let seen = seenMsgIdsByConvRef.current[convId];
+      if (!seen) {
+        seen = new Set(currentMessages.map((m) => m.id));
+        seenMsgIdsByConvRef.current[convId] = seen;
+      } else if (loadingOlder) {
+        for (const m of currentMessages) seen.add(m.id);
+      } else {
+        const newlyAdded: string[] = [];
+        for (const m of currentMessages) {
+          if (!seen.has(m.id)) {
+            seen.add(m.id);
+            newlyAdded.push(m.id);
+          }
+        }
+        // Only animate small live batches (<= 3 messages), never bulk history fetches
+        if (newlyAdded.length > 0 && newlyAdded.length <= 3) {
+          setRecentNewMsgIds((prev) => {
+            const next = new Set(prev);
+            for (const id of newlyAdded) next.add(id);
+            return next;
+          });
+          window.setTimeout(() => {
+            setRecentNewMsgIds((prev) => {
+              const next = new Set(prev);
+              for (const id of newlyAdded) next.delete(id);
+              return next;
+            });
+          }, 360);
+        }
+      }
+    }
 
     if (nearBottomRef.current && streamRef.current) {
       streamRef.current.scrollTop = streamRef.current.scrollHeight;
@@ -306,7 +364,7 @@ export function ChatView({
     } else if (curCount > prevCount && !loadingOlder) {
       setUnreadBelowCount((n) => n + (curCount - prevCount));
     }
-  }, [currentMessages, loadingOlder]);
+  }, [currentConv?.id, currentMessages, loadingOlder]);
 
   // Jump-to-message flash from History Explorer, Reply Quote, or FTS5 Search
   useEffect(() => {
@@ -670,12 +728,12 @@ export function ChatView({
     }
   };
 
-  // Auto-grow single-line Telegram pill textarea up to 160px
+  // Auto-grow single-line Telegram pill textarea up to 220px
   useEffect(() => {
     const el = composerRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
   }, [composerText, selectedConvId]);
 
   const filteredConversations = useMemo(() => {
@@ -737,14 +795,14 @@ export function ChatView({
   };
 
   return (
-    <div className="flex-1 min-w-0 h-full flex overflow-hidden relative">
+    <div className="flex-1 min-w-0 h-full flex overflow-hidden relative v-view-enter">
       {draggingOver && (
         <div
-          className="absolute inset-0 z-50 flex items-center justify-center p-8 pointer-events-none"
+          className="absolute inset-0 z-50 flex items-center justify-center p-8 pointer-events-none v-backdrop-enter"
           style={{ background: 'rgba(0, 153, 255, 0.14)', backdropFilter: 'blur(2px)' }}
         >
           <div
-            className="w-full h-full rounded-2xl border-2 border-dashed flex items-center justify-center text-base font-semibold"
+            className="w-full h-full rounded-2xl border-2 border-dashed flex items-center justify-center text-base font-semibold v-modal-enter"
             style={{ borderColor: 'var(--v-accent)', color: 'var(--v-accent)', background: 'rgba(0,153,255,0.08)' }}
           >
             松开即可添加图片或文件到待发送区
@@ -752,58 +810,104 @@ export function ChatView({
         </div>
       )}
 
-      {/* Column 2: 260px Conversation Sidebar */}
+      {/* Column 2: Resizable Conversation Sidebar (with 72px Telegram Pure-Avatar Compact Mode) */}
       <section
-        className="w-[260px] shrink-0 h-full flex flex-col overflow-hidden relative"
-        style={{ background: 'var(--v-sidebar)', borderRight: '1px solid var(--v-border)' }}
+        className="v-panel-smooth shrink-0 h-full flex flex-col overflow-hidden relative"
+        style={{
+          width: sidebarWidth,
+          background: 'var(--v-sidebar)',
+          borderRight: '1px solid var(--v-border)',
+        }}
       >
-        {/* Top Search + Plus */}
+        {/* Top Search + Plus (or Compact Expand + Plus) */}
         <div
-          className="h-14 shrink-0 px-3 flex items-center gap-2 relative"
+          className={`h-14 shrink-0 flex items-center relative ${
+            sidebarCompact ? 'justify-center gap-1 px-1.5' : 'px-3 gap-2'
+          }`}
           style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
         >
-          <div
-            className="flex-1 min-w-0 h-8 rounded-lg px-2.5 flex items-center gap-1.5"
-            style={{ background: 'var(--v-input-bg)' }}
-          >
-            <Search size={14} style={{ color: 'var(--v-text-muted)' }} className="shrink-0" />
-            <input
-              ref={searchInputRef}
-              value={sidebarQuery}
-              onChange={(e) => setSidebarQuery(e.target.value)}
-              placeholder="搜索 (Ctrl+K)"
-              className="w-full bg-transparent outline-none text-xs select-text"
-              style={{ color: 'var(--v-text)' }}
-            />
-            {sidebarQuery && (
+          {sidebarCompact ? (
+            <>
               <button
                 type="button"
-                onClick={() => setSidebarQuery('')}
-                className="text-[11px] cursor-pointer"
+                onClick={() => onUpdateLayout({ chatSidebarCompact: false })}
+                title="展开会话列表 (Ctrl+Shift+S)"
+                className="v-pressable w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                style={{ color: 'var(--v-text-sec)' }}
+              >
+                <PanelLeftOpen size={16} />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowPlusMenu((v) => !v);
+                }}
+                title="创建群聊 / 口令加群 / 新建 OneBot 端点"
+                className="v-pressable w-7 h-7 shrink-0 rounded-lg flex items-center justify-center cursor-pointer hover:opacity-80"
+                style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+              >
+                <Plus size={14} />
+              </button>
+            </>
+          ) : (
+            <>
+              <div
+                className="flex-1 min-w-0 h-8 rounded-lg px-2.5 flex items-center gap-1.5"
+                style={{ background: 'var(--v-input-bg)' }}
+              >
+                <Search size={14} style={{ color: 'var(--v-text-muted)' }} className="shrink-0" />
+                <input
+                  ref={searchInputRef}
+                  value={sidebarQuery}
+                  onChange={(e) => setSidebarQuery(e.target.value)}
+                  placeholder="搜索 (Ctrl+K)"
+                  className="w-full bg-transparent outline-none text-xs select-text"
+                  style={{ color: 'var(--v-text)' }}
+                />
+                {sidebarQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarQuery('')}
+                    className="text-[11px] cursor-pointer"
+                    style={{ color: 'var(--v-text-muted)' }}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowPlusMenu((v) => !v);
+                }}
+                title="创建群聊 / 口令加群 / 新建 OneBot 端点"
+                className="v-pressable w-8 h-8 shrink-0 rounded-lg flex items-center justify-center cursor-pointer hover:opacity-80"
+                style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+              >
+                <Plus size={16} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onUpdateLayout({ chatSidebarCompact: true })}
+                title="收起为纯头像模式 (Ctrl+Shift+S)"
+                className="v-pressable w-7 h-8 shrink-0 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
                 style={{ color: 'var(--v-text-muted)' }}
               >
-                ✕
+                <PanelLeftClose size={15} />
               </button>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              setShowPlusMenu((v) => !v);
-            }}
-            title="创建群聊 / 口令加群 / 新建 OneBot 端点"
-            className="w-8 h-8 shrink-0 rounded-lg flex items-center justify-center cursor-pointer transition hover:opacity-80"
-            style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
-          >
-            <Plus size={16} />
-          </button>
+            </>
+          )}
 
           {showPlusMenu && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-3 top-12 w-48 rounded-xl py-1.5 shadow-xl z-30"
+              className={`v-popover-down w-48 rounded-xl py-1.5 shadow-xl z-50 ${
+                sidebarCompact ? 'fixed left-[72px] top-[88px]' : 'absolute right-3 top-12'
+              }`}
               style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
             >
               <button
@@ -842,36 +946,42 @@ export function ChatView({
           )}
         </div>
 
-        {/* Quick Filter Pills */}
-        <div
-          className="px-2.5 py-1.5 shrink-0 flex items-center gap-1 text-[11px]"
-          style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
-        >
-          {([
-            ['all', '全部'],
-            ['unread', '未读'],
-            ['group', '群聊'],
-            ['private', '私聊'],
-          ] as const).map(([k, lbl]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setSidebarFilter(k)}
-              className="px-2 py-0.5 rounded-md cursor-pointer transition"
-              style={{
-                background: sidebarFilter === k ? 'var(--v-accent-soft)' : 'transparent',
-                color: sidebarFilter === k ? 'var(--v-accent-text)' : 'var(--v-text-muted)',
-                fontWeight: sidebarFilter === k ? 500 : 400,
-              }}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
+        {/* Quick Filter Pills (hidden in 72px pure-avatar compact mode) */}
+        {!sidebarCompact && (
+          <div
+            className="px-2.5 py-1.5 shrink-0 flex items-center gap-1 text-[11px]"
+            style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
+          >
+            {([
+              ['all', '全部'],
+              ['unread', '未读'],
+              ['group', '群聊'],
+              ['private', '私聊'],
+            ] as const).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setSidebarFilter(k)}
+                className="v-pressable px-2 py-0.5 rounded-md cursor-pointer"
+                style={{
+                  background: sidebarFilter === k ? 'var(--v-accent-soft)' : 'transparent',
+                  color: sidebarFilter === k ? 'var(--v-accent-text)' : 'var(--v-text-muted)',
+                  fontWeight: sidebarFilter === k ? 500 : 400,
+                }}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Conversation List */}
-        <div className="flex-1 min-h-0 overflow-y-auto vela-scroll p-2 space-y-0.5">
-          {sidebarQuery.trim() && ftsHits.length > 0 && (
+        <div
+          className={`flex-1 min-h-0 overflow-y-auto vela-scroll ${
+            sidebarCompact ? 'py-2 px-1.5 space-y-1.5 flex flex-col items-center' : 'p-2 space-y-0.5'
+          }`}
+        >
+          {!sidebarCompact && sidebarQuery.trim() && ftsHits.length > 0 && (
             <div className="mb-2 pb-2" style={{ borderBottom: '1px solid var(--v-border-subtle)' }}>
               <div className="px-2 py-1 text-[10.5px] font-medium" style={{ color: 'var(--v-text-muted)' }}>
                 聊天记录匹配 ({ftsHits.length})
@@ -904,15 +1014,77 @@ export function ChatView({
           )}
 
           {filteredConversations.length === 0 ? (
-            <div className="py-10 text-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
-              暂无匹配会话
-            </div>
+            !sidebarCompact && (
+              <div className="py-10 text-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
+                暂无匹配会话
+              </div>
+            )
           ) : (
             filteredConversations.map((c) => {
               const rc = entities.resolveConversation(c);
               const active = c.id === currentConv?.id;
               const draft = drafts[c.id];
               const oneLinePreview = (c.last_message_preview || '暂无消息').replace(/\s+/g, ' ');
+
+              if (sidebarCompact) {
+                return (
+                  <div
+                    key={c.id}
+                    onClick={() => onSelectConv(c.id)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setCtxMenu({ kind: 'conv', convId: c.id, x: e.clientX, y: e.clientY });
+                    }}
+                    title={`${rc.title}${oneLinePreview ? ` — ${oneLinePreview}` : ''}`}
+                    className="v-pressable relative w-[54px] h-[54px] shrink-0 rounded-2xl flex items-center justify-center cursor-pointer hover:bg-black/[0.04]"
+                    style={{
+                      background: active
+                        ? 'var(--v-surface-active)'
+                        : c.pinned
+                        ? 'var(--v-surface-hover)'
+                        : undefined,
+                    }}
+                  >
+                    {active && (
+                      <span
+                        className="absolute -left-[6px] top-1/2 -translate-y-1/2 w-[3px] h-6 rounded-r-full"
+                        style={{ background: 'var(--v-accent)' }}
+                      />
+                    )}
+                    <Avatar
+                      blobHash={rc.avatarBlob}
+                      mediaBaseUrl={mediaBaseUrl}
+                      seed={c.id}
+                      name={rc.title}
+                      size={42}
+                    />
+                    {c.unread_count > 0 && !c.muted && (
+                      <span
+                        className="v-rxn-pill absolute top-0.5 right-0.5 px-1 min-w-[17px] h-[17px] rounded-full bg-red-500 text-white text-[9.5px] font-medium flex items-center justify-center shadow-xs"
+                        style={{ border: '1.5px solid var(--v-sidebar)' }}
+                      >
+                        {c.unread_count > 99 ? '99+' : c.unread_count}
+                      </span>
+                    )}
+                    {c.unread_count > 0 && c.muted && (
+                      <span
+                        className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-zinc-400"
+                        style={{ border: '1.5px solid var(--v-sidebar)' }}
+                      />
+                    )}
+                    {c.pinned && c.unread_count === 0 && (
+                      <span
+                        className="absolute bottom-1 right-1 w-3.5 h-3.5 rounded-full flex items-center justify-center"
+                        style={{ background: 'var(--v-sidebar)' }}
+                      >
+                        <Pin size={8} style={{ color: 'var(--v-accent)' }} />
+                      </span>
+                    )}
+                  </div>
+                );
+              }
+
               return (
                 <div
                   key={c.id}
@@ -922,7 +1094,7 @@ export function ChatView({
                     e.stopPropagation();
                     setCtxMenu({ kind: 'conv', convId: c.id, x: e.clientX, y: e.clientY });
                   }}
-                  className="h-[62px] shrink-0 w-full px-2.5 rounded-xl flex items-center gap-2.5 cursor-pointer transition hover:bg-black/[0.03]"
+                  className="v-pressable h-[62px] shrink-0 w-full px-2.5 rounded-xl flex items-center gap-2.5 cursor-pointer hover:bg-black/[0.03]"
                   style={{
                     background: active
                       ? 'var(--v-surface-active)'
@@ -979,7 +1151,7 @@ export function ChatView({
                           <BellOff size={11} style={{ color: 'var(--v-text-muted)' }} />
                         )}
                         {c.unread_count > 0 && !c.muted && (
-                          <span className="px-1.5 min-w-[18px] h-[18px] rounded-full bg-red-500 text-white text-[10px] flex items-center justify-center">
+                          <span className="v-rxn-pill px-1.5 min-w-[18px] h-[18px] rounded-full bg-red-500 text-white text-[10px] flex items-center justify-center">
                             {c.unread_count > 99 ? '99+' : c.unread_count}
                           </span>
                         )}
@@ -995,6 +1167,51 @@ export function ChatView({
           )}
         </div>
       </section>
+
+      <SplitHandle
+        orientation="vertical"
+        ariaLabel="调整会话列表宽度"
+        title="左右拖动调整宽度 · 拖至最窄切换纯头像模式 · 双击恢复默认"
+        onDragStart={() => {
+          sidebarDragStartRef.current = sidebarWidth;
+        }}
+        onDrag={(delta) => {
+          const raw = sidebarDragStartRef.current + delta;
+          if (!sidebarCompact && raw < LAYOUT_LIMITS.chatSidebar.snapCollapseAt) {
+            onUpdateLayout({ chatSidebarCompact: true });
+          } else if (sidebarCompact && raw >= LAYOUT_LIMITS.chatSidebar.snapExpandAt) {
+            onUpdateLayout({
+              chatSidebarCompact: false,
+              chatSidebarWidth: Math.max(
+                LAYOUT_LIMITS.chatSidebar.min,
+                Math.min(LAYOUT_LIMITS.chatSidebar.max, Math.round(raw))
+              ),
+            });
+          } else if (!sidebarCompact) {
+            onUpdateLayout({
+              chatSidebarWidth: Math.max(
+                LAYOUT_LIMITS.chatSidebar.min,
+                Math.min(LAYOUT_LIMITS.chatSidebar.max, Math.round(raw))
+              ),
+            });
+          }
+        }}
+        onDoubleClickReset={() =>
+          onUpdateLayout({
+            chatSidebarCompact: false,
+            chatSidebarWidth: LAYOUT_LIMITS.chatSidebar.default,
+          })
+        }
+        onKeyStep={(step) =>
+          onUpdateLayout({
+            chatSidebarCompact: false,
+            chatSidebarWidth: Math.max(
+              LAYOUT_LIMITS.chatSidebar.min,
+              Math.min(LAYOUT_LIMITS.chatSidebar.max, sidebarWidth + step)
+            ),
+          })
+        }
+      />
 
       {/* Column 3: Main Chat Area (Telegram Ice-Blue Canvas + Floating Pill Composer) */}
       <main className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden vela-chat-canvas">
@@ -1073,7 +1290,7 @@ export function ChatView({
                   type="button"
                   onClick={onOpenHistory}
                   title="聊天记录管理器"
-                  className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                  className="v-pressable w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
                   style={{ color: 'var(--v-text-sec)' }}
                 >
                   <Search size={16} />
@@ -1084,17 +1301,20 @@ export function ChatView({
                       type="button"
                       onClick={() => onOpenModal('p2p-ticket')}
                       title="P2P 邀请口令"
-                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                      className="v-pressable w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
                       style={{ color: 'var(--v-text-sec)' }}
                     >
                       <Link2 size={16} />
                     </button>
                     <button
                       type="button"
-                      onClick={() => setDrawerOpen((v) => !v)}
-                      title="群信息与成员"
-                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
-                      style={{ color: 'var(--v-text-sec)' }}
+                      onClick={() => onUpdateLayout({ chatDrawerOpen: !drawerOpen })}
+                      title="群信息与成员 (Ctrl+.)"
+                      className="v-pressable w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                      style={{
+                        background: drawerOpen ? 'var(--v-accent-soft)' : 'transparent',
+                        color: drawerOpen ? 'var(--v-accent)' : 'var(--v-text-sec)',
+                      }}
                     >
                       <MoreHorizontal size={17} />
                     </button>
@@ -1184,6 +1404,7 @@ export function ChatView({
                           isLastInGroup={isLastInGroup}
                           isDark={isDark}
                           isHighlighted={highlightMsgId === m.id}
+                          animateEnter={recentNewMsgIds.has(m.id)}
                           canInspectSender={canInspectSender}
                           currentUserId={profile.id}
                           replyRef={replyRef}
@@ -1217,12 +1438,14 @@ export function ChatView({
               </div>
             </div>
 
-            {/* Scroll-to-bottom floating pill */}
-            {showScrollPill && (
+            {/* Scroll-to-bottom floating pill (Q-elastic spring enter/exit) */}
+            {scrollPillPresence.mounted && (
               <button
                 type="button"
                 onClick={scrollToBottom}
-                className="absolute right-6 bottom-[76px] z-20 px-3 py-1.5 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer transition hover:opacity-95"
+                className={`v-pressable absolute right-6 bottom-[76px] z-20 px-3 py-1.5 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer hover:opacity-95 ${
+                  scrollPillPresence.isExiting ? 'v-float-pill-exit' : 'v-float-pill-enter'
+                }`}
                 style={{ background: 'var(--v-accent)' }}
               >
                 {unreadBelowCount > 0 ? `↓ ${unreadBelowCount} 条新消息` : '↓ 回到最新'}
@@ -1235,7 +1458,7 @@ export function ChatView({
                 {/* @Mention Searchable Popover */}
                 {mentionMatches.length > 0 && (
                   <div
-                    className="absolute left-0 bottom-full mb-2 w-64 rounded-2xl py-1.5 shadow-2xl z-30"
+                    className="v-popover-up absolute left-0 bottom-full mb-2 w-64 rounded-2xl py-1.5 shadow-2xl z-30"
                     style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
                   >
                     <div className="px-3 py-1 flex items-center justify-between text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
@@ -1299,7 +1522,7 @@ export function ChatView({
                 {/* / Slash Command Popover */}
                 {slashMatches.length > 0 && (
                   <div
-                    className="absolute left-0 bottom-full mb-2 w-64 rounded-2xl py-1.5 shadow-2xl z-30"
+                    className="v-popover-up absolute left-0 bottom-full mb-2 w-64 rounded-2xl py-1.5 shadow-2xl z-30"
                     style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
                   >
                     <div className="px-3 py-1 text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
@@ -1330,7 +1553,7 @@ export function ChatView({
                 {showEmoji && (
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute left-0 bottom-full mb-2 w-64 p-2.5 rounded-2xl shadow-2xl z-30"
+                    className="v-popover-up absolute left-0 bottom-full mb-2 w-64 p-2.5 rounded-2xl shadow-2xl z-30"
                     style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
                   >
                     <div className="text-[11px] mb-1.5 px-1" style={{ color: 'var(--v-text-muted)' }}>
@@ -1345,7 +1568,7 @@ export function ChatView({
                             insertAtCursor(em);
                             setShowEmoji(false);
                           }}
-                          className="w-8 h-8 rounded-lg hover:bg-black/5 flex items-center justify-center cursor-pointer"
+                          className="v-pressable w-8 h-8 rounded-lg hover:bg-black/5 hover:scale-115 flex items-center justify-center cursor-pointer"
                         >
                           {em}
                         </button>
@@ -1362,71 +1585,79 @@ export function ChatView({
                     border: '1px solid var(--v-border)',
                   }}
                 >
-                  {/* Integrated Reply Preview Banner */}
-                  {replyTarget && (() => {
-                    const rtSender = entities.resolveMessageSender(replyTarget);
-                    const rtColor = actorAccentColor(rtSender.id, isDark);
-                    return (
-                      <div
-                        className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
-                        style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
-                      >
-                        <div
-                          className="min-w-0 flex-1 pl-2.5 border-l-[2.5px]"
-                          style={{ borderColor: rtColor }}
-                        >
-                          <div className="font-semibold text-[11.5px] truncate" style={{ color: rtColor }}>
-                            回复 {rtSender.displayName}
-                          </div>
-                          <div className="text-[11.5px] truncate" style={{ color: 'var(--v-text-sec)' }}>
-                            {plainPreview(replyTarget.segments)}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setReplyTarget(null)}
-                          className="w-6 h-6 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 shrink-0"
-                          style={{ color: 'var(--v-text-muted)' }}
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    );
-                  })()}
-
-                  {/* Integrated Pending Attachments Strip */}
-                  {pendingAtts.length > 0 && (
-                    <div
-                      className="px-3 py-2 flex items-center gap-2 flex-wrap max-h-24 overflow-y-auto vela-scroll"
-                      style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
-                    >
-                      {pendingAtts.map((a, i) => (
-                        <div
-                          key={`${a.blob_hash}-${i}`}
-                          className="pr-2 pl-1.5 py-1 rounded-xl flex items-center gap-2 text-xs"
-                          style={{ background: 'var(--v-input-bg)' }}
-                        >
-                          {a.is_image ? (
-                            <img
-                              src={`${mediaBaseUrl}/media/${a.blob_hash}`}
-                              alt={a.filename}
-                              className="w-8 h-8 rounded-lg object-cover shrink-0 bg-black/5"
-                            />
-                          ) : (
-                            <span className="pl-1">📄</span>
-                          )}
-                          <span className="max-w-[140px] truncate">{a.filename}</span>
-                          <button
-                            type="button"
-                            onClick={() => setPendingAtts((prev) => prev.filter((_, idx) => idx !== i))}
-                            className="cursor-pointer hover:text-red-500"
+                  {/* Integrated Reply Preview Banner (Smooth Accordion Expand) */}
+                  <div className="v-expand-grid" data-open={replyTarget ? 'true' : 'false'}>
+                    <div>
+                      {replyTarget && (() => {
+                        const rtSender = entities.resolveMessageSender(replyTarget);
+                        const rtColor = actorAccentColor(rtSender.id, isDark);
+                        return (
+                          <div
+                            className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
+                            style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
                           >
-                            ✕
-                          </button>
-                        </div>
-                      ))}
+                            <div
+                              className="min-w-0 flex-1 pl-2.5 border-l-[2.5px]"
+                              style={{ borderColor: rtColor }}
+                            >
+                              <div className="font-semibold text-[11.5px] truncate" style={{ color: rtColor }}>
+                                回复 {rtSender.displayName}
+                              </div>
+                              <div className="text-[11.5px] truncate" style={{ color: 'var(--v-text-sec)' }}>
+                                {plainPreview(replyTarget.segments)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setReplyTarget(null)}
+                              className="v-pressable w-6 h-6 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 shrink-0"
+                              style={{ color: 'var(--v-text-muted)' }}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
-                  )}
+                  </div>
+
+                  {/* Integrated Pending Attachments Strip (Smooth Accordion Expand) */}
+                  <div className="v-expand-grid" data-open={pendingAtts.length > 0 ? 'true' : 'false'}>
+                    <div>
+                      {pendingAtts.length > 0 && (
+                        <div
+                          className="px-3 py-2 flex items-center gap-2 flex-wrap max-h-24 overflow-y-auto vela-scroll"
+                          style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
+                        >
+                          {pendingAtts.map((a, i) => (
+                            <div
+                              key={`${a.blob_hash}-${i}`}
+                              className="v-rxn-pill pr-2 pl-1.5 py-1 rounded-xl flex items-center gap-2 text-xs"
+                              style={{ background: 'var(--v-input-bg)' }}
+                            >
+                              {a.is_image ? (
+                                <img
+                                  src={`${mediaBaseUrl}/media/${a.blob_hash}`}
+                                  alt={a.filename}
+                                  className="w-8 h-8 rounded-lg object-cover shrink-0 bg-black/5"
+                                />
+                              ) : (
+                                <span className="pl-1">📄</span>
+                              )}
+                              <span className="max-w-[140px] truncate">{a.filename}</span>
+                              <button
+                                type="button"
+                                onClick={() => setPendingAtts((prev) => prev.filter((_, idx) => idx !== i))}
+                                className="cursor-pointer hover:text-red-500"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
 
                   {/* Compact Single-Line Auto-Grow Input Row */}
                   <div className="flex items-end gap-0.5 px-2 py-1.5">
@@ -1437,7 +1668,7 @@ export function ChatView({
                         setShowEmoji((v) => !v);
                       }}
                       title="表情"
-                      className="w-8 h-8 shrink-0 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 transition"
+                      className="v-pressable w-8 h-8 shrink-0 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5"
                       style={{ color: 'var(--v-text-sec)' }}
                     >
                       <Smile size={18} />
@@ -1462,7 +1693,7 @@ export function ChatView({
                           ? '发消息 · @提及 · /指令 · Ctrl+V 贴图 (Shift+Enter 换行)'
                           : '发消息 · /指令 · Ctrl+V 贴图 (Shift+Enter 换行)'
                       }
-                      className="flex-1 min-w-0 min-h-[32px] max-h-[160px] resize-none bg-transparent outline-none text-[13.5px] leading-[1.45] py-1.5 px-1.5 vela-scroll select-text"
+                      className="flex-1 min-w-0 min-h-[32px] max-h-[220px] resize-none bg-transparent outline-none text-[13.5px] leading-[1.45] py-1.5 px-1.5 vela-scroll select-text"
                       style={{ color: 'var(--v-text)' }}
                     />
 
@@ -1475,7 +1706,7 @@ export function ChatView({
                             insertAtCursor('@');
                           }}
                           title="提及成员或 Bot"
-                          className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 text-[15px] font-medium transition"
+                          className="v-pressable w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 text-[15px] font-medium"
                           style={{ color: 'var(--v-text-sec)' }}
                         >
                           @
@@ -1485,7 +1716,7 @@ export function ChatView({
                         type="button"
                         onClick={() => void handlePickFiles(true)}
                         title="发送图片（支持 Ctrl+V 贴图与拖拽）"
-                        className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 transition"
+                        className="v-pressable w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5"
                         style={{ color: 'var(--v-text-sec)' }}
                       >
                         <ImageIcon size={17} />
@@ -1494,7 +1725,7 @@ export function ChatView({
                         type="button"
                         onClick={() => void handlePickFiles(false)}
                         title="发送文件"
-                        className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5 transition"
+                        className="v-pressable w-8 h-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/5"
                         style={{ color: 'var(--v-text-sec)' }}
                       >
                         <Folder size={17} />
@@ -1503,13 +1734,13 @@ export function ChatView({
                   </div>
                 </div>
 
-                {/* Telegram Floating Circular Send Button */}
+                {/* Telegram Floating Circular Send Button (Q-elastic spring) */}
                 <button
                   type="button"
                   onClick={() => void handleSend()}
                   disabled={!composerText.trim() && pendingAtts.length === 0}
                   title="发送消息 (Enter)"
-                  className="w-[44px] h-[44px] rounded-full shrink-0 flex items-center justify-center text-white shadow-md cursor-pointer transition hover:opacity-95 active:scale-95 disabled:opacity-40 disabled:cursor-default"
+                  className="v-send-btn w-[44px] h-[44px] rounded-full shrink-0 flex items-center justify-center text-white shadow-md cursor-pointer disabled:opacity-40 disabled:cursor-default"
                   style={{ background: 'var(--v-accent)' }}
                 >
                   <SendHorizontal size={18} className="translate-x-[1px]" />
@@ -1520,11 +1751,68 @@ export function ChatView({
         )}
       </main>
 
-      {/* Column 4: 228px Group Drawer */}
-      {currentConv && isGroup && drawerOpen && (
+      {/* Column 4: Resizable Group Drawer (Inline Push on Wide Windows, Overlay Slide on Narrow Windows) */}
+      {currentConv && isGroup && !isNarrowWindow && drawerOpen && (
+        <SplitHandle
+          orientation="vertical"
+          ariaLabel="调整群信息抽屉宽度"
+          title="左右拖动调整宽度 · 拖至最窄自动收起 · 双击恢复默认"
+          onDragStart={() => {
+            drawerDragStartRef.current = drawerWidth;
+          }}
+          onDrag={(delta) => {
+            const raw = drawerDragStartRef.current - delta;
+            if (raw < LAYOUT_LIMITS.chatDrawer.snapCloseAt) {
+              onUpdateLayout({ chatDrawerOpen: false });
+            } else {
+              onUpdateLayout({
+                chatDrawerWidth: Math.max(
+                  LAYOUT_LIMITS.chatDrawer.min,
+                  Math.min(LAYOUT_LIMITS.chatDrawer.max, Math.round(raw))
+                ),
+              });
+            }
+          }}
+          onDoubleClickReset={() =>
+            onUpdateLayout({ chatDrawerWidth: LAYOUT_LIMITS.chatDrawer.default })
+          }
+          onKeyStep={(step) =>
+            onUpdateLayout({
+              chatDrawerWidth: Math.max(
+                LAYOUT_LIMITS.chatDrawer.min,
+                Math.min(LAYOUT_LIMITS.chatDrawer.max, drawerWidth - step)
+              ),
+            })
+          }
+        />
+      )}
+
+      {currentConv && isGroup && isNarrowWindow && overlayDrawerPresence.mounted && (
+        <div
+          onClick={() => onUpdateLayout({ chatDrawerOpen: false })}
+          className={`absolute inset-0 z-20 ${
+            overlayDrawerPresence.isExiting ? 'v-backdrop-exit' : 'v-backdrop-enter'
+          }`}
+          style={{ background: 'rgba(15, 23, 42, 0.22)' }}
+        />
+      )}
+
+      {currentConv && isGroup && (!isNarrowWindow || overlayDrawerPresence.mounted) && (
         <aside
-          className="w-[228px] shrink-0 h-full flex flex-col overflow-hidden"
-          style={{ background: 'var(--v-sidebar)', borderLeft: '1px solid var(--v-border)' }}
+          className={`${
+            isNarrowWindow
+              ? `absolute right-0 top-0 bottom-0 z-30 shadow-2xl ${
+                  overlayDrawerPresence.isExiting ? 'v-drawer-overlay-exit' : 'v-drawer-overlay-enter'
+                }`
+              : 'v-panel-smooth shrink-0'
+          } h-full flex flex-col overflow-hidden`}
+          style={{
+            width: !isNarrowWindow ? (drawerOpen ? drawerWidth : 0) : drawerWidth,
+            opacity: !isNarrowWindow ? (drawerOpen ? 1 : 0) : 1,
+            pointerEvents: !isNarrowWindow && !drawerOpen ? 'none' : 'auto',
+            background: 'var(--v-sidebar)',
+            borderLeft: !isNarrowWindow && !drawerOpen ? 'none' : '1px solid var(--v-border)',
+          }}
         >
           {/* Editable Group Summary */}
           <div className="p-3.5" style={{ borderBottom: '1px solid var(--v-border-subtle)' }}>
@@ -1701,8 +1989,12 @@ export function ChatView({
       {memberPopover && currentConv && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute z-40 right-[236px] top-[128px] w-72 rounded-2xl p-4 shadow-2xl space-y-3"
-          style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
+          className="v-popover-down absolute z-40 top-[128px] w-72 rounded-2xl p-4 shadow-2xl space-y-3"
+          style={{
+            right: drawerOpen ? drawerWidth + 12 : 16,
+            background: 'var(--v-modal-bg)',
+            border: '1px solid var(--v-border)',
+          }}
         >
           <div className="flex items-center gap-3">
             <Avatar
@@ -1958,13 +2250,13 @@ export function ChatView({
             ctxMenu.msg.status !== 'recalled' &&
             ctxMenu.msg.status !== 'streaming' && (
               <div
-                className="mb-1.5 inline-flex items-center gap-0.5 px-2 py-1 rounded-full shadow-2xl"
+                className="v-rxn-bar mb-1.5 inline-flex items-center gap-0.5 px-2 py-1 rounded-full shadow-2xl"
                 style={{
                   background: 'var(--v-modal-bg)',
                   border: '1px solid var(--v-border)',
                 }}
               >
-                {QUICK_REACTIONS.map((em) => {
+                {QUICK_REACTIONS.map((em, idx) => {
                   const reactedByMe = (reactionsByMsg[ctxMenu.msg.id] || []).some(
                     (r) => r.emoji === em && r.user_id === profile.id
                   );
@@ -1983,10 +2275,13 @@ export function ChatView({
                         setCtxMenu(null);
                       }}
                       title={reactedByMe ? `取消 ${em}` : `回应 ${em}`}
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-[15px] cursor-pointer transition-transform hover:scale-125"
-                      style={{
-                        background: reactedByMe ? 'var(--v-accent-soft)' : 'transparent',
-                      }}
+                      className="v-rxn-emoji w-7 h-7 rounded-full flex items-center justify-center text-[15px] cursor-pointer transition-transform hover:scale-125 active:scale-90"
+                      style={
+                        {
+                          '--stagger-i': idx,
+                          background: reactedByMe ? 'var(--v-accent-soft)' : 'transparent',
+                        } as React.CSSProperties
+                      }
                     >
                       {em}
                     </button>
@@ -1996,7 +2291,7 @@ export function ChatView({
             )}
 
           <div
-            className="w-44 rounded-xl py-1.5 shadow-2xl text-xs"
+            className="v-ctx-menu w-44 rounded-xl py-1.5 shadow-2xl text-xs"
             style={{
               background: 'var(--v-modal-bg)',
               border: '1px solid var(--v-border)',

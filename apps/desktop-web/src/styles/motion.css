@@ -1,0 +1,415 @@
+/* ============================================================================
+   VelaChat Motion System — Q-Elastic Spring Physics + GPU-Composited 60/120fps
+   ============================================================================ */
+
+:root {
+  /* Timing Tokens */
+  --v-dur-instant: 110ms;
+  --v-dur-fast: 170ms;
+  --v-dur-normal: 230ms;
+  --v-dur-slow: 300ms;
+
+  /* Easing Curves (Q-Elastic Spring + Crisp Deceleration) */
+  --v-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --v-ease-spring-soft: cubic-bezier(0.22, 1.24, 0.36, 1);
+  --v-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --v-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --v-ease-std: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Global active drag lock (disables panel width transition & text selection during resize) */
+body[data-resizing="col"],
+body[data-resizing="col"] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+body[data-resizing="row"],
+body[data-resizing="row"] * {
+  cursor: row-resize !important;
+  user-select: none !important;
+}
+body[data-resizing] .v-panel-smooth {
+  transition: none !important;
+}
+
+.v-panel-smooth {
+  transition:
+    width 220ms var(--v-ease-out),
+    height 220ms var(--v-ease-out),
+    transform 220ms var(--v-ease-out),
+    opacity 180ms var(--v-ease-out);
+}
+
+/* ---- Split Handle (Invisible 7px Hitbox + Hover/Active 2px Ice-Blue Line) ---- */
+.v-split-handle {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 20;
+  outline: none;
+  touch-action: none;
+}
+.v-split-handle::after {
+  content: "";
+  position: absolute;
+  border-radius: 999px;
+  background: transparent;
+  transition: background-color 140ms ease, opacity 140ms ease, transform 160ms var(--v-ease-spring);
+}
+.v-split-handle-v {
+  width: 7px;
+  margin-left: -3px;
+  margin-right: -4px;
+  cursor: col-resize;
+}
+.v-split-handle-v::after {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%) scaleX(0.6);
+}
+.v-split-handle-v:hover::after,
+.v-split-handle-v:focus-visible::after,
+.v-split-handle-v[data-dragging="true"]::after {
+  background: var(--v-accent);
+  transform: translateX(-50%) scaleX(1);
+}
+.v-split-handle-h {
+  height: 7px;
+  margin-top: -3px;
+  margin-bottom: -4px;
+  cursor: row-resize;
+}
+.v-split-handle-h::after {
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%) scaleY(0.6);
+}
+.v-split-handle-h:hover::after,
+.v-split-handle-h:focus-visible::after,
+.v-split-handle-h[data-dragging="true"]::after {
+  background: var(--v-accent);
+  transform: translateY(-50%) scaleY(1);
+}
+
+/* ---- Pressable Micro-Feedback ---- */
+.v-pressable {
+  transition:
+    transform var(--v-dur-instant) var(--v-ease-spring),
+    background-color var(--v-dur-instant) ease,
+    opacity var(--v-dur-instant) ease,
+    box-shadow var(--v-dur-instant) ease;
+}
+.v-pressable:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+/* ---- Backdrop & Modal Spring Enter / Crisp Exit ---- */
+@keyframes vBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes vBackdropOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes vModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.93);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes vModalOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.95);
+  }
+}
+.v-backdrop-enter {
+  animation: vBackdropIn var(--v-dur-fast) var(--v-ease-out) both;
+}
+.v-backdrop-exit {
+  animation: vBackdropOut 135ms var(--v-ease-in) both;
+  pointer-events: none;
+}
+.v-modal-enter {
+  animation: vModalIn var(--v-dur-normal) var(--v-ease-spring-soft) both;
+}
+.v-modal-exit {
+  animation: vModalOut 135ms var(--v-ease-in) both;
+}
+
+/* ---- Popovers & Menus ---- */
+@keyframes vPopUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes vPopDown {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes vCtxPop {
+  from {
+    opacity: 0;
+    transform: scale(0.9) translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+@keyframes vEmojiStaggerIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.45);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.v-popover-up {
+  transform-origin: bottom center;
+  animation: vPopUp var(--v-dur-fast) var(--v-ease-spring-soft) both;
+}
+.v-popover-down {
+  transform-origin: top right;
+  animation: vPopDown var(--v-dur-fast) var(--v-ease-spring-soft) both;
+}
+.v-ctx-menu {
+  transform-origin: top left;
+  animation: vCtxPop var(--v-dur-fast) var(--v-ease-spring-soft) both;
+}
+.v-rxn-bar {
+  transform-origin: bottom left;
+  animation: vCtxPop var(--v-dur-fast) var(--v-ease-spring-soft) both;
+}
+.v-rxn-emoji {
+  animation: vEmojiStaggerIn 220ms var(--v-ease-spring) both;
+  animation-delay: calc(var(--stagger-i, 0) * 18ms);
+}
+
+/* ---- Real-Time Incoming/Outgoing Message Spring Rise ---- */
+@keyframes vMsgInSelf {
+  from {
+    opacity: 0;
+    transform: translate3d(8px, 10px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes vMsgInPeer {
+  from {
+    opacity: 0;
+    transform: translate3d(-8px, 10px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.v-msg-enter-self {
+  transform-origin: bottom right;
+  animation: vMsgInSelf 220ms var(--v-ease-spring-soft) both;
+}
+.v-msg-enter-peer {
+  transform-origin: bottom left;
+  animation: vMsgInPeer 220ms var(--v-ease-spring-soft) both;
+}
+
+/* ---- In-Bubble Reaction Pill Pop ---- */
+@keyframes vRxnPillPop {
+  from {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.v-rxn-pill {
+  animation: vRxnPillPop 220ms var(--v-ease-spring) both;
+  transition: transform 120ms var(--v-ease-spring), filter 120ms ease, background-color 150ms ease;
+}
+.v-rxn-pill:hover {
+  transform: scale(1.06);
+}
+.v-rxn-pill:active {
+  transform: scale(0.9);
+}
+
+/* ---- Toast & Scroll-to-Bottom Floating Pills ---- */
+@keyframes vToastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+@keyframes vToastOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.95);
+  }
+}
+.v-toast-enter {
+  animation: vToastIn 240ms var(--v-ease-spring) both;
+}
+.v-toast-exit {
+  animation: vToastOut 140ms var(--v-ease-in) both;
+}
+
+@keyframes vFloatPillIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes vFloatPillOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px) scale(0.88);
+  }
+}
+.v-float-pill-enter {
+  animation: vFloatPillIn 220ms var(--v-ease-spring) both;
+}
+.v-float-pill-exit {
+  animation: vFloatPillOut 130ms var(--v-ease-in) both;
+  pointer-events: none;
+}
+
+/* ---- Overlay Drawer Slide-In (Narrow Windows) ---- */
+@keyframes vDrawerOverlayIn {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes vDrawerOverlayOut {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+}
+.v-drawer-overlay-enter {
+  animation: vDrawerOverlayIn 220ms var(--v-ease-out) both;
+}
+.v-drawer-overlay-exit {
+  animation: vDrawerOverlayOut 150ms var(--v-ease-in) both;
+  pointer-events: none;
+}
+
+/* ---- Smooth Accordion Expand (Reply Quote / Pending Attachments) ---- */
+.v-expand-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 200ms var(--v-ease-spring-soft),
+    opacity 160ms var(--v-ease-out);
+}
+.v-expand-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.v-expand-grid > div {
+  overflow: hidden;
+}
+
+/* ---- View Cross-Fade ---- */
+@keyframes vViewFadeIn {
+  from {
+    opacity: 0.55;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.v-view-enter {
+  animation: vViewFadeIn 160ms var(--v-ease-out) both;
+}
+
+/* ---- Send Button Spring Ready State ---- */
+.v-send-btn {
+  transition:
+    transform 180ms var(--v-ease-spring),
+    opacity 150ms ease,
+    box-shadow 180ms ease;
+}
+.v-send-btn:not(:disabled):hover {
+  transform: scale(1.06);
+}
+.v-send-btn:not(:disabled):active {
+  transform: scale(0.9);
+}
+
+/* ---- Accessibility Guardrail: Respect OS Reduced Motion ---- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

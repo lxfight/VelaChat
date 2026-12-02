@@ -14,6 +14,8 @@ import { BotDraftMapper, type BotEditorDraft } from '../entities';
 import { dispatchCommand } from '../api';
 import { Avatar } from './Avatar';
 import { AvatarCropModal } from './AvatarCropModal';
+import { SplitHandle } from './SplitHandle';
+import { LAYOUT_LIMITS, type PanelLayoutState } from '../hooks/usePanelLayout';
 import type { ConfirmDialogState } from './ConfirmModal';
 
 interface BotWorkbenchProps {
@@ -25,6 +27,10 @@ interface BotWorkbenchProps {
   protocolLogs: ProtocolLogEntry[];
   onClearBotLogs: (botId: string) => void;
   mediaBaseUrl: string;
+  sidebarWidth: number;
+  configHeight: number;
+  configCollapsed: boolean;
+  onUpdateLayout: (patch: Partial<PanelLayoutState>) => void;
   onOpenAddBot: () => void;
   onOpenDmChat: (botId: string) => void;
   onConfirm: (cfg: ConfirmDialogState) => void;
@@ -59,11 +65,17 @@ export function BotWorkbench({
   protocolLogs,
   onClearBotLogs,
   mediaBaseUrl,
+  sidebarWidth,
+  configHeight,
+  configCollapsed,
+  onUpdateLayout,
   onOpenAddBot,
   onOpenDmChat,
   onConfirm,
   onToast,
 }: BotWorkbenchProps) {
+  const sidebarDragStartRef = useRef(sidebarWidth);
+  const configDragStartRef = useRef(configHeight);
   const currentPair = bots.find(([b]) => b.id === selectedBotId) || bots[0] || null;
   const bot = currentPair?.[0] || null;
   const connState = currentPair?.[1] || null;
@@ -188,11 +200,15 @@ export function BotWorkbench({
   };
 
   return (
-    <div className="flex-1 min-w-0 h-full flex overflow-hidden">
-      {/* Left 260px: OneBot v11 Endpoint List */}
+    <div className="flex-1 min-w-0 h-full flex overflow-hidden v-view-enter">
+      {/* Left Resizable OneBot v11 Endpoint List */}
       <section
-        className="w-[260px] shrink-0 h-full flex flex-col overflow-hidden"
-        style={{ background: 'var(--v-sidebar)', borderRight: '1px solid var(--v-border)' }}
+        className="v-panel-smooth shrink-0 h-full flex flex-col overflow-hidden"
+        style={{
+          width: sidebarWidth,
+          background: 'var(--v-sidebar)',
+          borderRight: '1px solid var(--v-border)',
+        }}
       >
         <div
           className="h-14 shrink-0 px-3.5 flex items-center justify-between"
@@ -271,6 +287,32 @@ export function BotWorkbench({
           )}
         </div>
       </section>
+
+      <SplitHandle
+        orientation="vertical"
+        ariaLabel="调整端点列表宽度"
+        onDragStart={() => {
+          sidebarDragStartRef.current = sidebarWidth;
+        }}
+        onDrag={(delta) => {
+          const next = Math.max(
+            LAYOUT_LIMITS.botSidebar.min,
+            Math.min(LAYOUT_LIMITS.botSidebar.max, sidebarDragStartRef.current + delta)
+          );
+          onUpdateLayout({ botSidebarWidth: Math.round(next) });
+        }}
+        onDoubleClickReset={() =>
+          onUpdateLayout({ botSidebarWidth: LAYOUT_LIMITS.botSidebar.default })
+        }
+        onKeyStep={(step) =>
+          onUpdateLayout({
+            botSidebarWidth: Math.max(
+              LAYOUT_LIMITS.botSidebar.min,
+              Math.min(LAYOUT_LIMITS.botSidebar.max, sidebarWidth + step)
+            ),
+          })
+        }
+      />
 
       {/* Right Full-Bleed Workbench */}
       <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden" style={{ background: 'var(--v-canvas)' }}>
@@ -384,11 +426,35 @@ export function BotWorkbench({
               </div>
             </div>
 
-            {/* Middle 2-Column Inline Editable Panels */}
-            <div
-              className="shrink-0 p-4 grid grid-cols-2 gap-4"
-              style={{ borderBottom: '1px solid var(--v-border)' }}
-            >
+            {/* Middle Resizable & Collapsible 2-Column Inline Editable Panels */}
+            {configCollapsed ? (
+              <div
+                className="v-panel-smooth h-[42px] shrink-0 px-5 flex items-center justify-between text-xs"
+                style={{ background: 'var(--v-surface)', borderBottom: '1px solid var(--v-border)' }}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="font-semibold">Bot 资料与 OneBot 连接配置</span>
+                  <span className="truncate" style={{ color: 'var(--v-text-muted)' }}>
+                    {protocolBadge(bot.protocol_mode)} · {bot.ws_url}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onUpdateLayout({ botConfigCollapsed: false })}
+                  className="v-pressable px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer shrink-0"
+                  style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                >
+                  展开配置面板
+                </button>
+              </div>
+            ) : (
+              <div
+                className="v-panel-smooth shrink-0 overflow-y-auto vela-scroll p-4 grid grid-cols-2 gap-4"
+                style={{
+                  height: configHeight,
+                  borderBottom: '1px solid var(--v-border)',
+                }}
+              >
               {/* Left Card: Bot Profile & Joined Groups */}
               <div
                 className="p-4 rounded-xl space-y-2.5 text-xs min-w-0"
@@ -582,6 +648,52 @@ export function BotWorkbench({
                 </div>
               </div>
             </div>
+            )}
+
+            <SplitHandle
+              orientation="horizontal"
+              ariaLabel="调整配置区与协议日志高度比例"
+              title="上下拖动调整日志区高度 · 拖到顶折叠配置 · 双击恢复默认"
+              onDragStart={() => {
+                configDragStartRef.current = configCollapsed ? 42 : configHeight;
+              }}
+              onDrag={(delta) => {
+                const raw = configDragStartRef.current + delta;
+                if (!configCollapsed && raw < LAYOUT_LIMITS.botConfig.snapCollapseAt) {
+                  onUpdateLayout({ botConfigCollapsed: true });
+                } else if (configCollapsed && raw >= LAYOUT_LIMITS.botConfig.snapCollapseAt + 24) {
+                  onUpdateLayout({
+                    botConfigCollapsed: false,
+                    botConfigHeight: Math.max(
+                      LAYOUT_LIMITS.botConfig.min,
+                      Math.min(LAYOUT_LIMITS.botConfig.max, Math.round(raw))
+                    ),
+                  });
+                } else if (!configCollapsed) {
+                  onUpdateLayout({
+                    botConfigHeight: Math.max(
+                      LAYOUT_LIMITS.botConfig.min,
+                      Math.min(LAYOUT_LIMITS.botConfig.max, Math.round(raw))
+                    ),
+                  });
+                }
+              }}
+              onDoubleClickReset={() =>
+                onUpdateLayout({
+                  botConfigCollapsed: false,
+                  botConfigHeight: LAYOUT_LIMITS.botConfig.default,
+                })
+              }
+              onKeyStep={(step) =>
+                onUpdateLayout({
+                  botConfigCollapsed: false,
+                  botConfigHeight: Math.max(
+                    LAYOUT_LIMITS.botConfig.min,
+                    Math.min(LAYOUT_LIMITS.botConfig.max, configHeight + step)
+                  ),
+                })
+              }
+            />
 
             {/* Bottom Full-Height Dedicated Per-Bot Real-Time Protocol Log Console */}
             <div className="flex-1 min-h-0 flex flex-col p-4 overflow-hidden">

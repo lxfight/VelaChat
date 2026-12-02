@@ -10,19 +10,25 @@ export interface ConfirmDialogState {
 
 export function ConfirmModal({
   state,
+  isExiting = false,
   onClose,
 }: {
   state: ConfirmDialogState;
+  isExiting?: boolean;
   onClose: () => void;
 }) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-6"
-      style={{ background: 'var(--v-overlay)' }}
+      className={`fixed inset-0 z-50 flex items-center justify-center p-6 ${
+        isExiting ? 'v-backdrop-exit' : 'v-backdrop-enter'
+      }`}
+      style={{ background: 'var(--v-overlay)', backdropFilter: 'blur(2px)' }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[390px] rounded-2xl shadow-2xl overflow-hidden"
+        className={`w-full max-w-[390px] rounded-2xl shadow-2xl overflow-hidden ${
+          isExiting ? 'v-modal-exit' : 'v-modal-enter'
+        }`}
         style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
         onClick={(e) => e.stopPropagation()}
       >

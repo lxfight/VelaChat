@@ -21,6 +21,7 @@ interface MessageBubbleProps {
   isLastInGroup: boolean;
   isDark: boolean;
   isHighlighted: boolean;
+  animateEnter?: boolean;
   canInspectSender: boolean;
   currentUserId: string;
   replyRef: ChatMessage | null;
@@ -68,6 +69,7 @@ export function MessageBubble({
   isLastInGroup,
   isDark,
   isHighlighted,
+  animateEnter = false,
   canInspectSender,
   currentUserId,
   replyRef,
@@ -202,7 +204,9 @@ export function MessageBubble({
         onDoubleClick={() => {
           if (!isRecalled && !isStreaming) onReply(m);
         }}
-        className="relative min-w-0 max-w-[78%]"
+        className={`relative min-w-0 max-w-[78%] ${
+          animateEnter ? (isMe ? 'v-msg-enter-self' : 'v-msg-enter-peer') : ''
+        }`}
       >
           {/* Crisp Telegram Bottom Corner SVG Tail */}
           {showTail && (
@@ -535,7 +539,7 @@ export function MessageBubble({
                             type="button"
                             onClick={() => onToggleReaction(m.id, em)}
                             title={info.byMe ? '点击取消回应' : '点击 +1 回应'}
-                            className="px-1.5 py-0.5 rounded-full text-[11px] leading-none flex items-center gap-1 cursor-pointer transition hover:brightness-95"
+                            className="v-rxn-pill px-1.5 py-0.5 rounded-full text-[11px] leading-none flex items-center gap-1 cursor-pointer hover:brightness-95"
                             style={{
                               background: info.byMe
                                 ? 'var(--v-accent)'

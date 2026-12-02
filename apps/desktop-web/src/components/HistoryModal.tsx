@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Download, ExternalLink, Search, X } from 'lucide-react';
 import {
   type ChatMessage,
@@ -12,6 +12,8 @@ import {
 import type { EntityRegistry } from '../entities';
 import { openBlobFile, pickSaveFilePath, saveBlobToFile } from '../api';
 import { Avatar } from './Avatar';
+import { SplitHandle } from './SplitHandle';
+import { LAYOUT_LIMITS } from '../hooks/usePanelLayout';
 import { MarkdownView } from '../markdown';
 import type { LightboxImageItem } from './ChatView';
 
@@ -20,6 +22,9 @@ interface HistoryModalProps {
   messages: ChatMessage[];
   entities: EntityRegistry;
   mediaBaseUrl: string;
+  splitRatio: number;
+  onChangeSplitRatio: (ratio: number) => void;
+  isExiting?: boolean;
   onClose: () => void;
   onJumpToMessage: (msgId: string) => void;
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
@@ -49,11 +54,16 @@ export function HistoryModal({
   messages,
   entities,
   mediaBaseUrl,
+  splitRatio,
+  onChangeSplitRatio,
+  isExiting = false,
   onClose,
   onJumpToMessage,
   onOpenLightbox,
   onToast,
 }: HistoryModalProps) {
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const splitDragStartRatioRef = useRef(splitRatio);
   const [tab, setTab] = useState<HistoryTab>('all');
   const [query, setQuery] = useState('');
   const [senderFilter, setSenderFilter] = useState('all');
@@ -183,7 +193,9 @@ export function HistoryModal({
 
   return (
     <div
-      className="w-[94%] max-w-[960px] h-[84vh] max-h-[660px] flex flex-col rounded-2xl shadow-2xl overflow-hidden"
+      className={`w-[94%] max-w-[960px] h-[84vh] max-h-[660px] flex flex-col rounded-2xl shadow-2xl overflow-hidden ${
+        isExiting ? 'v-modal-exit' : 'v-modal-enter'
+      }`}
       style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
       onClick={(e) => e.stopPropagation()}
     >
@@ -438,11 +450,14 @@ export function HistoryModal({
           )}
         </div>
       ) : (
-        <div className="flex-1 min-h-0 flex overflow-hidden">
-          {/* Left 56%: Compact Date-Grouped High-Density List */}
+        <div ref={splitContainerRef} className="flex-1 min-h-0 flex overflow-hidden">
+          {/* Left Resizable: Compact Date-Grouped High-Density List */}
           <div
-            className="w-[56%] shrink-0 min-h-0 overflow-y-auto vela-scroll p-3 space-y-3"
-            style={{ borderRight: '1px solid var(--v-border-subtle)' }}
+            className="shrink-0 min-h-0 overflow-y-auto vela-scroll p-3 space-y-3"
+            style={{
+              width: `${Math.round(splitRatio * 1000) / 10}%`,
+              borderRight: '1px solid var(--v-border-subtle)',
+            }}
           >
             {grouped.length === 0 ? (
               <div className="h-full flex items-center justify-center text-xs" style={{ color: 'var(--v-text-muted)' }}>
@@ -510,7 +525,32 @@ export function HistoryModal({
             )}
           </div>
 
-          {/* Right 44%: Full Rich Media Detail & Context Preview */}
+          <SplitHandle
+            orientation="vertical"
+            ariaLabel="调整聊天记录列表与详情预览比例"
+            onDragStart={() => {
+              splitDragStartRatioRef.current = splitRatio;
+            }}
+            onDrag={(delta) => {
+              const w = splitContainerRef.current?.getBoundingClientRect().width || 800;
+              const next = Math.max(
+                LAYOUT_LIMITS.historySplit.min,
+                Math.min(LAYOUT_LIMITS.historySplit.max, splitDragStartRatioRef.current + delta / w)
+              );
+              onChangeSplitRatio(Number(next.toFixed(4)));
+            }}
+            onDoubleClickReset={() => onChangeSplitRatio(LAYOUT_LIMITS.historySplit.default)}
+            onKeyStep={(step) => {
+              const w = splitContainerRef.current?.getBoundingClientRect().width || 800;
+              const next = Math.max(
+                LAYOUT_LIMITS.historySplit.min,
+                Math.min(LAYOUT_LIMITS.historySplit.max, splitRatio + step / w)
+              );
+              onChangeSplitRatio(Number(next.toFixed(4)));
+            }}
+          />
+
+          {/* Right Panel: Full Rich Media Detail & Context Preview */}
           <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
             {!activeMsg ? (
               <div className="h-full flex items-center justify-center text-xs" style={{ color: 'var(--v-text-muted)' }}>

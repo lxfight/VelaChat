@@ -28,6 +28,8 @@ import { BotWorkbench } from './components/BotWorkbench';
 import { HistoryModal } from './components/HistoryModal';
 import { Modals, type ActiveModal } from './components/Modals';
 import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal';
+import { usePanelLayout } from './hooks/usePanelLayout';
+import { useBooleanPresence, usePresence } from './hooks/usePresence';
 
 type ToastType = 'info' | 'success' | 'error';
 
@@ -61,6 +63,20 @@ export default function App() {
   const [showHistory, setShowHistory] = useState(false);
   const [highlightMsgId, setHighlightMsgId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; type: ToastType } | null>(null);
+
+  const {
+    layout,
+    isNarrowWindow,
+    effectiveChatSidebarWidth,
+    updateLayout,
+    toggleSidebarCompact,
+    toggleDrawerOpen,
+  } = usePanelLayout();
+
+  const historyPresence = useBooleanPresence(showHistory, 145);
+  const modalPresence = usePresence(activeModal, 145);
+  const confirmPresence = usePresence(confirmState, 145);
+  const toastPresence = usePresence(toast, 150);
 
   const toastTimerRef = useRef<number | null>(null);
   const pendingP2pUpgradeRef = useRef(false);
@@ -114,7 +130,16 @@ export default function App() {
         if (key === 'k') {
           e.preventDefault();
           setActiveNav('chat');
-          setTimeout(() => searchInputRef.current?.focus(), 0);
+          updateLayout({ chatSidebarCompact: false });
+          setTimeout(() => searchInputRef.current?.focus(), 20);
+        } else if (e.shiftKey && key === 's') {
+          e.preventDefault();
+          setActiveNav('chat');
+          toggleSidebarCompact();
+        } else if (e.key === '.') {
+          e.preventDefault();
+          setActiveNav('chat');
+          toggleDrawerOpen();
         } else if (key === ',') {
           e.preventDefault();
           void refreshBlobBytes();
@@ -130,7 +155,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [confirmState, refreshBlobBytes]);
+  }, [confirmState, refreshBlobBytes, toggleDrawerOpen, toggleSidebarCompact, updateLayout]);
 
   // Boot: subscribe to live VelaCore events BEFORE snapshot so zero startup events are missed
   useEffect(() => {
@@ -376,10 +401,11 @@ export default function App() {
   const presenceColor =
     profile.presence === 'online' ? '#10b981' : profile.presence === 'busy' ? '#ef4444' : '#f59e0b';
 
+  const renderedToast = toastPresence.rendered;
   const toastBg =
-    toast?.type === 'error'
+    renderedToast?.type === 'error'
       ? 'rgba(220, 38, 38, 0.94)'
-      : toast?.type === 'success'
+      : renderedToast?.type === 'success'
       ? 'rgba(16, 185, 129, 0.94)'
       : 'rgba(15, 23, 42, 0.92)';
 
@@ -419,15 +445,23 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveNav('chat')}
                 title="消息 (Ctrl+1)"
-                className="relative w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer transition"
+                className="v-pressable relative w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
                 style={{
                   background: activeNav === 'chat' ? 'var(--v-accent-soft)' : 'transparent',
                   color: activeNav === 'chat' ? 'var(--v-accent)' : 'var(--v-text-sec)',
                 }}
               >
+                <span
+                  className="absolute -left-[10px] top-1/2 -translate-y-1/2 w-[3.5px] rounded-r-full transition-all duration-200"
+                  style={{
+                    height: activeNav === 'chat' ? 20 : 0,
+                    opacity: activeNav === 'chat' ? 1 : 0,
+                    background: 'var(--v-accent)',
+                  }}
+                />
                 <MessageCircle size={20} />
                 {totalUnread > 0 && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-500" />
+                  <span className="v-rxn-pill absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-500" />
                 )}
               </button>
 
@@ -435,17 +469,25 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveNav('bots')}
                 title="OneBot v11 端点工作台 (Ctrl+2)"
-                className="relative w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer transition"
+                className="v-pressable relative w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
                 style={{
                   background: activeNav === 'bots' ? 'var(--v-accent-soft)' : 'transparent',
                   color: activeNav === 'bots' ? 'var(--v-accent)' : 'var(--v-text-sec)',
                 }}
               >
+                <span
+                  className="absolute -left-[10px] top-1/2 -translate-y-1/2 w-[3.5px] rounded-r-full transition-all duration-200"
+                  style={{
+                    height: activeNav === 'bots' ? 20 : 0,
+                    opacity: activeNav === 'bots' ? 1 : 0,
+                    background: 'var(--v-accent)',
+                  }}
+                />
                 <Bot size={20} />
                 {hasBotError && (
                   <span
                     title="有已启用的 OneBot 端点连接异常"
-                    className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-500"
+                    className="v-rxn-pill absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-500"
                   />
                 )}
               </button>
@@ -459,7 +501,7 @@ export default function App() {
               setActiveModal({ kind: 'settings', tab: 'appearance' });
             }}
             title="系统设置 (Ctrl+,)"
-            className="w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer transition hover:bg-black/5"
+            className="v-pressable w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer hover:bg-black/5"
             style={{ color: 'var(--v-text-sec)' }}
           >
             <Settings size={20} />
@@ -483,6 +525,12 @@ export default function App() {
             highlightMsgId={highlightMsgId}
             onClearHighlight={() => setHighlightMsgId(null)}
             searchInputRef={searchInputRef}
+            sidebarWidth={effectiveChatSidebarWidth}
+            sidebarCompact={layout.chatSidebarCompact}
+            drawerWidth={layout.chatDrawerWidth}
+            drawerOpen={layout.chatDrawerOpen}
+            isNarrowWindow={isNarrowWindow}
+            onUpdateLayout={updateLayout}
             onOpenModal={(kind) => setActiveModal({ kind })}
             onOpenHistory={handleOpenHistory}
             onOpenLightbox={handleOpenLightbox}
@@ -499,6 +547,10 @@ export default function App() {
             protocolLogs={protocolLogs}
             onClearBotLogs={(bid) => setProtocolLogs((prev) => prev.filter((l) => l.bot_id !== bid))}
             mediaBaseUrl={mediaBaseUrl}
+            sidebarWidth={layout.botSidebarWidth}
+            configHeight={layout.botConfigHeight}
+            configCollapsed={layout.botConfigCollapsed}
+            onUpdateLayout={updateLayout}
             onOpenAddBot={() => setActiveModal({ kind: 'add-bot' })}
             onOpenDmChat={async (botId) => {
               try {
@@ -515,10 +567,12 @@ export default function App() {
       </div>
 
       {/* Wide High-Density History Explorer Modal */}
-      {showHistory && currentConv && (
+      {historyPresence.mounted && currentConv && (
         <div
-          className="fixed inset-0 z-40 flex items-center justify-center p-5"
-          style={{ background: 'var(--v-overlay)' }}
+          className={`fixed inset-0 z-40 flex items-center justify-center p-5 ${
+            historyPresence.isExiting ? 'v-backdrop-exit' : 'v-backdrop-enter'
+          }`}
+          style={{ background: 'var(--v-overlay)', backdropFilter: 'blur(2px)' }}
           onClick={() => setShowHistory(false)}
         >
           <HistoryModal
@@ -526,6 +580,9 @@ export default function App() {
             messages={messagesByConv[currentConv.id] || []}
             entities={entities}
             mediaBaseUrl={mediaBaseUrl}
+            splitRatio={layout.historySplitRatio}
+            onChangeSplitRatio={(ratio) => updateLayout({ historySplitRatio: ratio })}
+            isExiting={historyPresence.isExiting}
             onClose={() => setShowHistory(false)}
             onJumpToMessage={(mid) => {
               setShowHistory(false);
@@ -541,14 +598,17 @@ export default function App() {
       )}
 
       {/* Centered Modals */}
-      {activeModal && (
+      {modalPresence.rendered && (
         <div
-          className="fixed inset-0 z-40 flex items-center justify-center p-6"
-          style={{ background: 'var(--v-overlay)' }}
+          className={`fixed inset-0 z-40 flex items-center justify-center p-6 ${
+            modalPresence.isExiting ? 'v-backdrop-exit' : 'v-backdrop-enter'
+          }`}
+          style={{ background: 'var(--v-overlay)', backdropFilter: 'blur(2px)' }}
           onClick={() => setActiveModal(null)}
         >
           <Modals
-            modal={activeModal}
+            modal={modalPresence.rendered}
+            isExiting={modalPresence.isExiting}
             onClose={() => setActiveModal(null)}
             profile={profile}
             settings={settings}
@@ -572,18 +632,24 @@ export default function App() {
       )}
 
       {/* Destructive Action Confirmation Dialog */}
-      {confirmState && (
-        <ConfirmModal state={confirmState} onClose={() => setConfirmState(null)} />
+      {confirmPresence.rendered && (
+        <ConfirmModal
+          state={confirmPresence.rendered}
+          isExiting={confirmPresence.isExiting}
+          onClose={() => setConfirmState(null)}
+        />
       )}
 
-      {/* Auto-Dismiss Status Toast */}
-      {toast && (
+      {/* Auto-Dismiss Status Toast (Q-elastic spring enter/exit) */}
+      {renderedToast && (
         <div
           onClick={() => setToast(null)}
-          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer"
+          className={`fixed bottom-5 left-1/2 z-50 px-4 py-2 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer ${
+            toastPresence.isExiting ? 'v-toast-exit' : 'v-toast-enter'
+          }`}
           style={{ background: toastBg }}
         >
-          {toast.msg}
+          {renderedToast.msg}
         </div>
       )}
     </div>

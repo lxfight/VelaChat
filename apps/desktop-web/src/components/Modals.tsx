@@ -36,6 +36,7 @@ export type ActiveModal =
 
 interface ModalsProps {
   modal: ActiveModal;
+  isExiting?: boolean;
   onClose: () => void;
   profile: UserProfile;
   settings: AppSettings;
@@ -57,17 +58,21 @@ interface ModalsProps {
 function ModalShell({
   title,
   maxWidth = 450,
+  isExiting = false,
   onClose,
   children,
 }: {
   title: string;
   maxWidth?: number;
+  isExiting?: boolean;
   onClose: () => void;
   children: React.ReactNode;
 }) {
   return (
     <div
-      className="w-full rounded-2xl shadow-2xl overflow-hidden"
+      className={`w-full rounded-2xl shadow-2xl overflow-hidden ${
+        isExiting ? 'v-modal-exit' : 'v-modal-enter'
+      }`}
       style={{ maxWidth, background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
       onClick={(e) => e.stopPropagation()}
     >
@@ -93,11 +98,13 @@ function ModalShell({
 function LightboxView({
   items,
   initialIndex,
+  isExiting = false,
   onClose,
   onToast,
 }: {
   items: LightboxImageItem[];
   initialIndex: number;
+  isExiting?: boolean;
   onClose: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }) {
@@ -152,7 +159,9 @@ function LightboxView({
 
   return (
     <div
-      className="w-[92%] max-w-[900px] h-[84vh] max-h-[700px] rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+      className={`w-[92%] max-w-[900px] h-[84vh] max-h-[700px] rounded-2xl shadow-2xl overflow-hidden flex flex-col ${
+        isExiting ? 'v-modal-exit' : 'v-modal-enter'
+      }`}
       style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
       onClick={(e) => e.stopPropagation()}
     >
@@ -251,7 +260,9 @@ function LightboxView({
           src={item.url}
           alt={item.title}
           draggable={false}
-          className="max-w-full max-h-full object-contain transition-transform duration-75"
+          className={`max-w-full max-h-full object-contain ${
+            dragging ? 'transition-none' : 'transition-transform duration-150 ease-out'
+          }`}
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
           }}
@@ -292,6 +303,7 @@ function LightboxView({
 
 export function Modals({
   modal,
+  isExiting = false,
   onClose,
   profile,
   settings,
@@ -353,6 +365,7 @@ export function Modals({
       <LightboxView
         items={modal.items}
         initialIndex={modal.index}
+        isExiting={isExiting}
         onClose={onClose}
         onToast={onToast}
       />
@@ -362,7 +375,7 @@ export function Modals({
   if (modal.kind === 'profile') {
     return (
       <>
-        <ModalShell title="编辑个人名片" maxWidth={430} onClose={onClose}>
+        <ModalShell title="编辑个人名片" maxWidth={430} isExiting={isExiting} onClose={onClose}>
           <div className="space-y-3.5 text-xs">
             <div className="flex items-center gap-3.5">
               <Avatar
@@ -514,7 +527,7 @@ export function Modals({
   if (modal.kind === 'edit-group' && currentConv) {
     return (
       <>
-        <ModalShell title="编辑群信息" maxWidth={450} onClose={onClose}>
+        <ModalShell title="编辑群信息" maxWidth={450} isExiting={isExiting} onClose={onClose}>
           <div className="space-y-3 text-xs">
             <div className="flex items-center gap-3">
               <Avatar
@@ -668,7 +681,7 @@ export function Modals({
 
   if (modal.kind === 'create-group') {
     return (
-      <ModalShell title="创建群聊" maxWidth={440} onClose={onClose}>
+      <ModalShell title="创建群聊" maxWidth={440} isExiting={isExiting} onClose={onClose}>
         <div className="space-y-3 text-xs">
           <div>
             <label className="block mb-1" style={{ color: 'var(--v-text-sec)' }}>
@@ -769,7 +782,7 @@ export function Modals({
 
   if (modal.kind === 'join-ticket') {
     return (
-      <ModalShell title="口令加入 P2P 群" maxWidth={440} onClose={onClose}>
+      <ModalShell title="口令加入 P2P 群" maxWidth={440} isExiting={isExiting} onClose={onClose}>
         <div className="space-y-3 text-xs">
           <textarea
             rows={3}
@@ -817,7 +830,7 @@ export function Modals({
   if (modal.kind === 'p2p-ticket' && currentConv) {
     const ticket = groupTickets[currentConv.id];
     return (
-      <ModalShell title="P2P 邀请口令" maxWidth={460} onClose={onClose}>
+      <ModalShell title="P2P 邀请口令" maxWidth={460} isExiting={isExiting} onClose={onClose}>
         <div className="space-y-3 text-xs">
           {ticket ? (
             <div className="p-3 rounded-lg font-mono break-all select-text" style={{ background: 'var(--v-input-bg)' }}>
@@ -881,7 +894,7 @@ export function Modals({
 
   if (modal.kind === 'add-bot') {
     return (
-      <ModalShell title="新建 OneBot v11 端点" maxWidth={460} onClose={onClose}>
+      <ModalShell title="新建 OneBot v11 端点" maxWidth={460} isExiting={isExiting} onClose={onClose}>
         <div className="space-y-3 text-xs">
           <div>
             <label className="block mb-1" style={{ color: 'var(--v-text-sec)' }}>
@@ -989,7 +1002,7 @@ export function Modals({
 
   if (modal.kind === 'invite-bot' && currentConv) {
     return (
-      <ModalShell title="管理本群 OneBot 端点" maxWidth={400} onClose={onClose}>
+      <ModalShell title="管理本群 OneBot 端点" maxWidth={400} isExiting={isExiting} onClose={onClose}>
         <div className="space-y-2 text-xs">
           {bots.length === 0 ? (
             <div style={{ color: 'var(--v-text-muted)' }}>暂无已创建的端点，请先前往左侧「OneBot 端点」新建。</div>
@@ -1045,7 +1058,7 @@ export function Modals({
     };
 
     return (
-      <ModalShell title="系统设置" maxWidth={620} onClose={onClose}>
+      <ModalShell title="系统设置" maxWidth={620} isExiting={isExiting} onClose={onClose}>
         <div className="flex gap-4 min-h-[300px]">
           <div className="w-32 shrink-0 space-y-1 text-xs">
             {([

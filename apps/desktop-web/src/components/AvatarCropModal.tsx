@@ -306,12 +306,12 @@ export function AvatarCropModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-6"
-      style={{ background: 'var(--v-overlay)' }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-6 v-backdrop-enter"
+      style={{ background: 'var(--v-overlay)', backdropFilter: 'blur(2px)' }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[490px] rounded-2xl shadow-2xl overflow-hidden"
+        className="w-full max-w-[490px] rounded-2xl shadow-2xl overflow-hidden v-modal-enter"
         style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
         onClick={(e) => e.stopPropagation()}
       >
