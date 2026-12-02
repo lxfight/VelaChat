@@ -4,6 +4,7 @@ mod commands;
 mod notify;
 mod platform_win;
 mod tray;
+mod updater;
 
 use std::sync::{Arc, RwLock};
 
@@ -45,7 +46,10 @@ fn main() {
         let _ = sync_auto_launch(true, initial_settings.start_minimized);
     }
 
-    let state = Arc::new(AppState { core: core.clone() });
+    let state = Arc::new(AppState {
+        core: core.clone(),
+        updater: updater::UpdaterState::default(),
+    });
     let state_for_close = Arc::clone(&state);
     let tray_slot: Arc<RwLock<Option<Arc<TrayController>>>> = Arc::new(RwLock::new(None));
     let tray_slot_setup = Arc::clone(&tray_slot);
@@ -77,6 +81,12 @@ fn main() {
             commands::total_blob_bytes,
             commands::test_notification,
             commands::sync_window_theme,
+            commands::get_app_info,
+            commands::check_for_updates,
+            commands::download_update,
+            commands::cancel_update_download,
+            commands::install_downloaded_update,
+            commands::open_external_url,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

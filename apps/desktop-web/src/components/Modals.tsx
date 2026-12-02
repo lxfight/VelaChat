@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   type AppSettings,
   type BotConfig,
@@ -25,12 +25,16 @@ import { Avatar } from './Avatar';
 import { AvatarCropModal } from './AvatarCropModal';
 import { ForwardDetailModal } from './ForwardDetailModal';
 import { GroupAnnouncementsModal } from './GroupAnnouncementsModal';
+import { AboutSettingsTab } from './modals/AboutSettingsTab';
 import { ContactModal } from './modals/ContactModal';
 import { LightboxModal } from './modals/LightboxModal';
 import { ModalShell } from './modals/ModalShell';
 import { playMessageChime } from '../utils/sound';
+import type { AppUpdaterController } from '../hooks/useAppUpdater';
 import type { ConfirmDialogState } from './ConfirmModal';
 import type { LightboxImageItem } from './ChatView';
+
+export type SettingsTab = 'appearance' | 'network' | 'security' | 'about';
 
 export type ActiveModal =
   | { kind: 'profile' }
@@ -44,7 +48,7 @@ export type ActiveModal =
   | { kind: 'add-bot' }
   | { kind: 'invite-bot' }
   | { kind: 'lightbox'; items: LightboxImageItem[]; index: number }
-  | { kind: 'settings'; tab: 'appearance' | 'network' | 'security' };
+  | { kind: 'settings'; tab: SettingsTab };
 
 interface ModalsProps {
   modal: ActiveModal;
@@ -54,6 +58,7 @@ interface ModalsProps {
   profile: UserProfile;
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings) => void;
+  updater: AppUpdaterController;
   currentConv: Conversation | null;
   currentMembers: GroupMember[];
   currentAnnouncements: GroupAnnouncement[];
@@ -83,6 +88,7 @@ export function Modals({
   profile,
   settings,
   onUpdateSettings,
+  updater,
   currentConv,
   currentMembers,
   currentAnnouncements,
@@ -133,9 +139,14 @@ export function Modals({
   const [nbTok, setNbTok] = useState('');
 
   // Settings tab & fields
-  const [setTab, setSetTab] = useState<'appearance' | 'network' | 'security'>(
+  const [setTab, setSetTab] = useState<SettingsTab>(
     modal.kind === 'settings' ? modal.tab : 'appearance'
   );
+  useEffect(() => {
+    if (modal.kind === 'settings') {
+      setSetTab(modal.tab);
+    }
+  }, [modal]);
   const [relayUrl, setRelayUrl] = useState(settings.custom_relay_url || '');
   const [cacheLimitMb, setCacheLimitMb] = useState(String(settings.max_blob_cache_mb || 1024));
   const [showImportIdentity, setShowImportIdentity] = useState(false);
@@ -291,7 +302,7 @@ export function Modals({
                     try {
                       const code = await exportContactTicket().catch(() => myContactTicket || '');
                       if (!code) {
-                        onToast('当前为本地模式，暂无法生成 P2P 好友码', 'error');
+                        onToast('当前处于本地离线模式，请先启用 P2P 网络以生成好友码', 'error');
                         return;
                       }
                       await navigator.clipboard.writeText(code);
@@ -898,21 +909,29 @@ export function Modals({
         <div className="flex gap-4 min-h-[300px]">
           <div className="w-32 shrink-0 space-y-1 text-xs">
             {([
-              ['appearance', '外观与窗口'],
-              ['network', '网络与缓存'],
-              ['security', '身份与关于'],
+              ['appearance', '常规与外观'],
+              ['network', '网络与存储'],
+              ['security', '账户与安全'],
+              ['about', '关于与更新'],
             ] as const).map(([k, lbl]) => (
               <button
                 key={k}
                 type="button"
                 onClick={() => setSetTab(k)}
-                className="w-full px-3 py-2 rounded-lg text-left cursor-pointer"
+                className="w-full px-3 py-2 rounded-lg text-left cursor-pointer flex items-center justify-between gap-2"
                 style={{
                   background: setTab === k ? 'var(--v-accent-soft)' : 'transparent',
                   color: setTab === k ? 'var(--v-accent-text)' : 'var(--v-text-sec)',
                 }}
               >
-                {lbl}
+                <span>{lbl}</span>
+                {k === 'about' && updater.hasUnignoredUpdate && (
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ background: 'var(--v-accent)' }}
+                    title="发现新版本"
+                  />
+                )}
               </button>
             ))}
           </div>
@@ -1059,19 +1078,19 @@ export function Modals({
             {setTab === 'network' && (
               <>
                 <div className="p-3 rounded-xl space-y-1" style={{ background: 'var(--v-input-bg)' }}>
-                  <div className="font-medium">P2P 传输引擎：{transportKind}</div>
+                  <div className="font-medium">点对点传输引擎：{transportKind}</div>
                   <div className="text-[11px] font-mono break-all" style={{ color: 'var(--v-text-muted)' }}>
-                    节点 ID：{nodeId || '本地模式'}
+                    节点标识：{nodeId || '离线（本地模式）'}
                   </div>
                 </div>
 
                 <div>
-                  <label className="block font-medium mb-1">自定义 Iroh 中继服务器 URL（可选）</label>
+                  <label className="block font-medium mb-1">自定义 Iroh 中继服务器（可选）</label>
                   <div className="flex gap-2">
                     <input
                       value={relayUrl}
                       onChange={(e) => setRelayUrl(e.target.value)}
-                      placeholder="留空使用默认公共中继"
+                      placeholder="留空则使用默认公共中继节点"
                       className="flex-1 h-9 px-3 rounded-lg outline-none font-mono select-text"
                       style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
                     />
@@ -1079,7 +1098,7 @@ export function Modals({
                       type="button"
                       onClick={() => {
                         saveSettings({ custom_relay_url: relayUrl.trim() });
-                        onToast('中继配置已保存（下次启动生效）', 'success');
+                        onToast('中继配置已保存，将在下次启动时生效', 'success');
                       }}
                       className="px-3 rounded-lg cursor-pointer"
                       style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
@@ -1092,9 +1111,9 @@ export function Modals({
                 <div className="p-3 rounded-xl space-y-2.5" style={{ background: 'var(--v-input-bg)' }}>
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="font-medium">本地 Blob 媒体缓存（LRU）</div>
+                      <div className="font-medium">媒体与文件缓存</div>
                       <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
-                        当前占用 {(totalBlobBytes / (1024 * 1024)).toFixed(2)} MB · 上限 {settings.max_blob_cache_mb} MB
+                        本地已占用 {(totalBlobBytes / (1024 * 1024)).toFixed(2)} MB · 上限 {settings.max_blob_cache_mb} MB（超限时自动清理较早访问的文件）
                       </div>
                     </div>
                     <button
@@ -1105,7 +1124,7 @@ export function Modals({
                           saveSettings({ max_blob_cache_mb: limitMb });
                           await dispatchCommand({ PruneBlobsLru: { max_mb: limitMb } });
                           await onRefreshBlobBytes();
-                          onToast('已按 LRU 策略清理媒体缓存', 'success');
+                          onToast('本地媒体缓存清理完成', 'success');
                         } catch (err) {
                           onToast(`清理缓存失败: ${String(err)}`, 'error');
                         }
@@ -1152,9 +1171,9 @@ export function Modals({
                 <div className="p-3.5 rounded-xl space-y-2.5" style={{ background: 'var(--v-input-bg)' }}>
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="font-medium">Ed25519 本地身份备份与恢复</div>
+                      <div className="font-medium">身份密钥备份与恢复</div>
                       <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
-                        导出或导入密钥 JSON 用于换机恢复身份
+                        通过 Ed25519 密钥 JSON 在多设备间迁移或恢复本地身份，请妥善保管
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -1191,7 +1210,7 @@ export function Modals({
                         rows={4}
                         value={importJson}
                         onChange={(e) => setImportJson(e.target.value)}
-                        placeholder='粘贴之前导出的 Ed25519 IdentityBackup JSON...'
+                        placeholder="请粘贴已导出的身份备份 JSON 内容..."
                         className="w-full p-2 rounded-lg outline-none font-mono text-[11px] resize-none select-text"
                         style={{ background: 'var(--v-surface)', color: 'var(--v-text)' }}
                       />
@@ -1230,13 +1249,25 @@ export function Modals({
                   )}
                 </div>
 
-                <div className="p-3.5 rounded-xl leading-relaxed" style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}>
-                  <div className="font-medium mb-1" style={{ color: 'var(--v-text)' }}>
-                    关于 VelaChat 与合规声明
+                <div
+                  className="p-3.5 rounded-xl leading-relaxed text-[11px]"
+                  style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+                >
+                  <div className="font-medium text-xs mb-1" style={{ color: 'var(--v-text)' }}>
+                    安全提示
                   </div>
-                  VelaChat 为协议中立的开源本地桌面客户端与标准 OneBot v11 端点工具，不提供开发者托管的中心服务器，不含任何商业 IM 逆向代码；外部网络节点与机器人内容责任由使用者自行承担。
+                  身份密钥代表您在 P2P 网络中的唯一身份凭证，且仅保存在本地设备中。请勿将导出的备份 JSON 分享给他人或上传至公共仓库。
                 </div>
               </>
+            )}
+
+            {setTab === 'about' && (
+              <AboutSettingsTab
+                settings={settings}
+                updater={updater}
+                onSaveSettings={saveSettings}
+                onToast={onToast}
+              />
             )}
           </div>
         </div>

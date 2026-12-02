@@ -301,6 +301,8 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
     assert!(!legacy_parsed.auto_launch);
     assert!(!legacy_parsed.start_minimized);
     assert!(legacy_parsed.sound_enabled);
+    assert!(legacy_parsed.auto_check_updates);
+    assert_eq!(legacy_parsed.ignored_update_version, "");
 
     let settings = AppSettings {
         theme_mode: "dark".into(),
@@ -311,6 +313,8 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
         auto_launch: true,
         start_minimized: true,
         sound_enabled: false,
+        auto_check_updates: false,
+        ignored_update_version: "0.2.0".into(),
     };
     core.save_settings(settings.clone()).unwrap();
     core.shutdown().await;

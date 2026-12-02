@@ -24,6 +24,7 @@ const ID_TOGGLE_CLOSE_TO_TRAY: &str = "tray:toggle_close_to_tray";
 const ID_NAV_CHAT: &str = "tray:nav:chat";
 const ID_NAV_BOTS: &str = "tray:nav:bots";
 const ID_NAV_SETTINGS: &str = "tray:nav:settings";
+const ID_CHECK_UPDATES: &str = "tray:check_updates";
 const ID_QUIT: &str = "tray:quit";
 
 pub struct TrayController {
@@ -88,10 +89,12 @@ impl TrayController {
         let nav_bots = MenuItem::with_id(app, ID_NAV_BOTS, "打开 Bot 工作台", true, None::<&str>)?;
         let nav_settings =
             MenuItem::with_id(app, ID_NAV_SETTINGS, "系统设置...", true, None::<&str>)?;
+        let check_updates_item =
+            MenuItem::with_id(app, ID_CHECK_UPDATES, "检查更新...", true, None::<&str>)?;
 
         let sep4 = PredefinedMenuItem::separator(app)?;
         let quit_item =
-            MenuItem::with_id(app, ID_QUIT, "彻底退出 VelaChat", true, None::<&str>)?;
+            MenuItem::with_id(app, ID_QUIT, "退出 VelaChat", true, None::<&str>)?;
 
         let menu = Menu::with_items(
             app,
@@ -109,6 +112,7 @@ impl TrayController {
                 &nav_chat,
                 &nav_bots,
                 &nav_settings,
+                &check_updates_item,
                 &sep4,
                 &quit_item,
             ],
@@ -405,6 +409,11 @@ fn handle_menu_event(app: &AppHandle, core: &VelaCore, ctrl: &Arc<TrayController
             show_and_focus_main_window(app);
             ctrl.refresh_window_label(app);
             let _ = app.emit("vela://tray-action", "settings");
+        }
+        ID_CHECK_UPDATES => {
+            show_and_focus_main_window(app);
+            ctrl.refresh_window_label(app);
+            let _ = app.emit("vela://tray-action", "updates");
         }
         ID_QUIT => {
             app.exit(0);

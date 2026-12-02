@@ -19,10 +19,11 @@ chrono.workspace = true
 uuid.workspace = true
 dirs.workspace = true
 hex.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 tokio-tungstenite.workspace = true
-futures-util.workspace = true
 axum.workspace = true
-reqwest.workspace = true

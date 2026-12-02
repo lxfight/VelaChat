@@ -2,6 +2,7 @@ mod governance;
 mod messaging;
 mod onebot_bridge;
 mod p2p_sync;
+pub mod updater;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

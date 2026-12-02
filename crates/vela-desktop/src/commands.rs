@@ -19,9 +19,12 @@ use crate::notify;
 use crate::platform_win::{
     WinMenuThemeMode, apply_windows_chrome_colors, apply_windows_menu_theme, sync_auto_launch,
 };
+use crate::updater::{AppInfoDto, UpdaterState};
+use vela_core::updater::UpdateCheckResult;
 
 pub struct AppState {
     pub core: VelaCore,
+    pub updater: UpdaterState,
 }
 
 #[derive(Debug, Serialize)]
@@ -400,4 +403,55 @@ pub fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) {
     } else {
         WinMenuThemeMode::ForceLight
     });
+}
+
+#[tauri::command]
+pub fn get_app_info() -> AppInfoDto {
+    UpdaterState::app_info()
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    state: State<'_, Arc<AppState>>,
+) -> Result<UpdateCheckResult, String> {
+    state.updater.check_updates().await
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    download_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+) -> Result<String, String> {
+    state
+        .updater
+        .download_update(app, download_url, asset_name, expected_sha256)
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_update_download(state: State<'_, Arc<AppState>>) {
+    state.updater.cancel_download();
+}
+
+#[tauri::command]
+pub fn install_downloaded_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    downloaded_path: Option<String>,
+) -> Result<(), String> {
+    state.updater.install_downloaded(&app, downloaded_path)
+}
+
+#[tauri::command]
+pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅支持打开 HTTP/HTTPS 外部链接".to_string());
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| format!("打开外部链接失败: {e}"))
 }

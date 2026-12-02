@@ -36,7 +36,7 @@ export function ContactModal({
     try {
       const code = await exportContactTicket().catch(() => myContactTicket || '');
       if (!code) {
-        onToast('当前为本地模式，暂无法生成 P2P 好友码', 'error');
+        onToast('当前处于本地离线模式，请先启用 P2P 网络以生成好友码', 'error');
         return;
       }
       await navigator.clipboard.writeText(code);

@@ -47,6 +47,7 @@ toml = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
 blake3 = "1"
+sha2 = "0.10"
 
 # Storage
 rusqlite = { version = "0.32", features = ["bundled"] }

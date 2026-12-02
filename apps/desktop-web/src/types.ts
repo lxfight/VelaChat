@@ -153,6 +153,39 @@ export interface AppSettings {
   auto_launch: boolean;
   start_minimized: boolean;
   sound_enabled: boolean;
+  auto_check_updates: boolean;
+  ignored_update_version: string;
+}
+
+export interface AppInfoDto {
+  version: string;
+  os: string;
+  arch: string;
+  repo_url: string;
+  releases_url: string;
+  license: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  published_at: string | null;
+  release_url: string;
+  asset_name: string | null;
+  asset_size: number | null;
+  download_url: string | null;
+  sha256: string | null;
+  target_platform: string;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number;
+  stage: 'downloading' | 'verifying' | 'completed' | 'cancelled' | 'error' | string;
 }
 
 export interface InitialSnapshotDto {

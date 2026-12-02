@@ -1,42 +1,122 @@
-# VelaChat
+<p align="center">
+  <img src="crates/vela-desktop/icons/icon.png" width="96" height="96" alt="VelaChat Logo" />
+</p>
 
-VelaChat 是一个基于 **Rust + GPUI** 构建的开源、跨平台、无中心服务端桌面即时通讯与 AI Bot 互动平台，原生将 **OneBot v11** 协议作为一等公民设计，方便零门槛接入 **AstrBot** 等开源机器人框架。
+<h1 align="center">VelaChat</h1>
+
+<p align="center">
+  开源、本地优先（Local-First）的桌面即时通讯客户端，原生融合 <strong>Iroh 去中心化 P2P 通讯</strong> 与标准 <strong>OneBot v11 机器人协议</strong>。
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-1D9BF0.svg" alt="License" /></a>
+  <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust" />
+  <img src="https://img.shields.io/badge/Tauri-v2-24C8DB.svg" alt="Tauri v2" />
+  <img src="https://img.shields.io/badge/React-19-61DAFB.svg" alt="React 19" />
+</p>
+
+---
+
+## 项目简介
+
+VelaChat 是一款采用 **Rust + Tauri v2 + React 19** 构建的现代化桌面即时通讯软件。所有聊天记录、媒体缓存与身份密钥均优先持久化于本地设备，无需依赖开发者托管的中心化服务器；同时提供完整的去中心化点对点联机能力与标准 OneBot v11 协议接入能力，适用于个人日常点对点加密通讯、小团队去中心化群聊以及各类开源 AI / 自动化机器人的桌面交互与调试。
 
 ## 核心特性
 
-- **本地优先（Local-First）**：零注册开箱即用，消息与媒体全部本地 SQLite + 内容寻址 Blob 持久化。
-- **OneBot v11 一等公民**：内置反向 WebSocket 客户端、多 Bot 实例管理、防死循环路由与本地回环媒体代理，30 秒直连 AstrBot。
-- **无中心服务端多人互动**：架构支持单机多 Bot 虚拟群，并平滑扩展至基于 Iroh 的去中心化 P2P 联机群与无界面常在线守护端（`vela-headless`）。
-- **高性能原生桌面**：GPUI GPU 硬件加速渲染，Tokio 后台异步隔离。
+### 去中心化 P2P 通讯与同步
+- **好友码与对称 1v1 私聊**：基于本地 Ed25519 身份生成可分享的 `vela-peer1:` 好友码，支持联系人管理、备注编辑与端到端对称私聊通道。
+- **P2P 群聊与断线追赶**：通过 `vela1:` 邀请口令快速加入基于 Iroh Gossip 的去中心化群组；后加入或重连节点自动追赶历史消息、群资料、多条公告、精华消息集合与全员禁言状态。
+- **实时状态感知**：支持在线 / 忙碌 / 离开状态同步、实时“正在输入中…”提示与自定义中继节点配置。
 
-## Workspace 结构
+### 完整的即时通讯交互体验
+- **富文本与多媒体消息**：支持图片（含灯箱缩放）、视频气泡、文件收发、浏览器原生 `MediaRecorder` 语音录制与 Markdown / 代码块高亮渲染。
+- **消息管理**：支持已发送消息编辑（同步更新全文索引与 P2P 远端）、撤回、引用回复、表情回应、戳一戳、失败消息一键重发，以及多选逐条/合并转发。
+- **群组治理体系**：支持群主/管理员权限、多条群公告与单条置顶、精华消息、全员禁言与单人禁言、成员名片与角色管理。
+- **本地存储与全文检索**：基于 SQLite WAL + FTS5 实现高性能本地消息持久化与全局历史检索，配合内容寻址 Blob 缓存与 LRU 自动清理策略。
 
-- `crates/vela-protocol`：领域模型、消息段、事件契约与签名/ID 映射规范
-- `crates/vela-storage`：SQLite WAL 持久化、FTS5 检索与 Blob 媒体缓存
-- `crates/vela-transport`：可插拔传输层抽象（`LocalTransport` / 后续 `IrohTransport`）
-- `crates/vela-onebot`：OneBot v11 协议网关与本地媒体代理
-- `crates/vela-core`：无 UI 依赖的核心业务状态机、事件总线与 Bot 路由引擎
-- `crates/vela-desktop`：GPUI 跨平台桌面客户端
-- `crates/vela-headless`：无界面常在线守护端 CLI
+### 原生桌面体验与应用更新
+- **桌面集成**：支持单实例互斥唤醒、Windows 11 深/浅色主题同步、自定义托盘菜单与未读角标、可点击直达会话的系统通知、柔和提示音、开机自启与静默托盘驻留。
+- **应用内更新**：对接 GitHub Releases，支持后台静默检查更新、更新说明预览、流式进度下载、SHA-256 完整性校验与一键启动安装程序。
+- **无界面守护端（`vela-headless`）**：提供轻量级命令行节点，可部署于服务器保持群组同步与机器人在线。
 
-## 快速运行
+### 开放机器人协议（OneBot v11）
+- 原生实现标准 **OneBot v11** 协议网关，支持反向 WebSocket、正向 WebSocket 与 HTTP 上报模式，内置多实例管理、流式消息输出、循环防护路由、本地媒体代理以及实时协议调试工作台。
 
-```bash
-# 运行桌面客户端
-cargo run -p vela-desktop
+---
 
-# 运行黑盒集成测试
-cargo test --workspace
+## 技术栈与 Workspace 架构
+
+VelaChat 采用前后端清晰解耦的模块化多 Crate 架构：
+
+```text
+vela-chat/
+├── apps/
+│   └── desktop-web/        # React 19 + TypeScript + Tailwind CSS v4 + Vite 6 桌面前端
+├── crates/
+│   ├── vela-protocol/      # 领域模型、消息段、事件契约、邀请码/好友码与签名规范
+│   ├── vela-storage/       # SQLite WAL 持久化（7 个领域子模块）、FTS5 检索与 Blob 缓存
+│   ├── vela-transport/     # 可插拔传输层抽象（LocalTransport / IrohTransport）
+│   ├── vela-onebot/        # 标准 OneBot v11 协议编解码、网关与本地媒体代理
+│   ├── vela-core/          # 无 UI 依赖的核心引擎（消息、治理、P2P 同步、OneBot 桥接、更新器）
+│   ├── vela-desktop/       # Tauri v2 桌面宿主（单实例、托盘、通知、IPC、更新与平台集成）
+│   └── vela-headless/      # 无界面常在线守护节点 CLI
+└── .github/workflows/      # GitHub Actions 自动化构建与 Release 发布流水线
 ```
 
-## 合规与免责声明
+---
 
-VelaChat 是一款完全独立自研、面向开发者与开源社区的本地桌面客户端与协议适配工具：
+## 开发与构建
 
-1. 本软件**不提供任何开发者托管的云端聊天服务或 AI 内容生成服务**。
-2. 本软件仅实现公开中立的 OneBot v11 接口规范，**不包含也不涉及任何商业即时通讯软件的逆向、注入或私有协议**。
-3. 使用者自行连接的第三方网络节点、机器人框架或大模型 API 所产生的内容及合规责任由使用者自行承担。
+### 环境要求
+- **Rust**：Stable 工具链（Edition 2024），Windows 下需安装 MSVC Build Tools
+- **Node.js**：v20+ 与 **pnpm** v9+
+- **Tauri CLI**（仅打包安装包时需要）：`cargo install tauri-cli --locked`
 
-## License
+### 本地开发与编译
 
-Licensed under the [Apache-2.0](LICENSE) License.
+```bash
+# 1. 安装前端依赖并构建静态资源
+cd apps/desktop-web
+pnpm install
+pnpm build
+
+# 2. 返回仓库根目录运行桌面客户端
+cd ../..
+cargo run -p vela-desktop
+
+# 3. 编译 Release 桌面端可执行文件
+cargo build --release -p vela-desktop
+```
+
+### 打包 Windows 安装包（NSIS / MSI）
+
+```bash
+cd crates/vela-desktop
+cargo tauri build
+```
+
+打包产物位于 `target/release/bundle/nsis/` 与 `target/release/bundle/msi/`。推送符合 `v*.*.*` 格式的 Git Tag 时，[release.yml](.github/workflows/release.yml) 会自动构建安装包并生成 `SHA256SUMS.txt` 发布至 GitHub Releases。
+
+### 质量门禁与纯黑盒测试
+
+本项目核心测试套件全部采用**端到端纯黑盒集成测试**（覆盖多节点真实 Iroh P2P 通讯、OneBot v11 完整协议矩阵、消息互动与治理、更新校验与持久化恢复）：
+
+```bash
+# 运行全工作区纯黑盒测试
+cargo test --workspace
+
+# 运行全工作区严格 Clippy 检查（零警告门禁）
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+---
+
+## 架构说明与开源许可
+
+VelaChat 为完全独立实现的开源本地优先桌面客户端与开放协议工具：
+
+1. **本地优先与隐私边界**：客户端不依赖开发者托管的中心化聊天或内容生成服务器，用户数据与身份密钥默认保存于本地设备。
+2. **开放协议定位**：网络与机器人接入均基于公开的 Iroh P2P 及标准 OneBot v11 规范实现。
+3. **第三方服务责任**：使用者自行连接的外部对等节点、中继服务或第三方机器人服务所产生的数据与内容，由相应服务提供方与使用者自行负责。
+
+本项目基于 [Apache-2.0](LICENSE) 开源协议发布。

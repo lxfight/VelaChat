@@ -274,6 +274,10 @@ pub struct AppSettings {
     pub start_minimized: bool,
     #[serde(default = "default_true")]
     pub sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub ignored_update_version: String,
 }
 
 impl Default for AppSettings {
@@ -287,6 +291,8 @@ impl Default for AppSettings {
             auto_launch: false,
             start_minimized: false,
             sound_enabled: true,
+            auto_check_updates: true,
+            ignored_update_version: String::new(),
         }
     }
 }

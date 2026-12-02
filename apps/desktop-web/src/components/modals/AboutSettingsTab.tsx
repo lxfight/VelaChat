@@ -1,0 +1,343 @@
+import { useState } from 'react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import type { AppSettings } from '../../types';
+import type { AppUpdaterController } from '../../hooks/useAppUpdater';
+import { openExternalUrl } from '../../api';
+import appIcon from '../../assets/app-icon.png';
+
+interface AboutSettingsTabProps {
+  settings: AppSettings;
+  updater: AppUpdaterController;
+  onSaveSettings: (patch: Partial<AppSettings>) => void;
+  onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatPublishedDate(iso: string | null): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
+}
+
+export function AboutSettingsTab({
+  settings,
+  updater,
+  onSaveSettings,
+  onToast,
+}: AboutSettingsTabProps) {
+  const [notesExpanded, setNotesExpanded] = useState(true);
+  const { appInfo, checking, downloading, result, progress, downloadedPath, error } = updater;
+  const isIgnored = Boolean(
+    result?.has_update && result.latest_version === settings.ignored_update_version
+  );
+
+  return (
+    <div className="space-y-3.5">
+      {/* Brand Identity Card */}
+      <div
+        className="p-4 rounded-xl flex items-center justify-between gap-3"
+        style={{ background: 'var(--v-input-bg)' }}
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <img
+            src={appIcon}
+            alt="VelaChat"
+            className="w-12 h-12 rounded-xl object-contain shrink-0"
+            draggable={false}
+          />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-sm font-semibold" style={{ color: 'var(--v-text)' }}>
+                VelaChat
+              </span>
+              <span
+                className="px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium"
+                style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+              >
+                v{appInfo.version}
+              </span>
+              <span
+                className="px-1.5 py-0.5 rounded text-[10px] font-mono"
+                style={{ background: 'var(--v-surface)', color: 'var(--v-text-muted)' }}
+              >
+                {appInfo.os} · {appInfo.arch}
+              </span>
+            </div>
+            <div className="text-[11px] mt-1 leading-snug" style={{ color: 'var(--v-text-sec)' }}>
+              开源、本地优先的 P2P 与 OneBot v11 桌面即时通讯客户端
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Software Update Card */}
+      <div className="p-3.5 rounded-xl space-y-3" style={{ background: 'var(--v-input-bg)' }}>
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="font-medium flex items-center gap-1.5" style={{ color: 'var(--v-text)' }}>
+              软件更新
+              {result?.has_update && !isIgnored && (
+                <span
+                  className="px-1.5 py-0.5 rounded text-[10px] font-medium text-white"
+                  style={{ background: 'var(--v-accent)' }}
+                >
+                  新版本 v{result.latest_version}
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] mt-0.5" style={{ color: 'var(--v-text-muted)' }}>
+              {checking
+                ? '正在连接 GitHub Releases 检查最新版本...'
+                : result?.has_update
+                ? `检测到新版本 v${result.latest_version}${
+                    formatPublishedDate(result.published_at)
+                      ? ` · 发布于 ${formatPublishedDate(result.published_at)}`
+                      : ''
+                  }`
+                : result
+                ? `当前已是最新版本（v${result.current_version}）`
+                : '通过 GitHub Releases 获取安全稳定的桌面端更新'}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={checking || downloading}
+            onClick={() => void updater.checkNow(true)}
+            className="px-3 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+            style={{ background: 'var(--v-surface)', color: 'var(--v-text)' }}
+          >
+            <RefreshCw size={12} className={checking ? 'animate-spin' : ''} />
+            {checking ? '检查中...' : '检查更新'}
+          </button>
+        </div>
+
+        {error && (
+          <div
+            className="px-3 py-2 rounded-lg text-[11px] leading-relaxed"
+            style={{ background: 'rgba(239, 68, 68, 0.12)', color: '#ef4444' }}
+          >
+            {error}
+          </div>
+        )}
+
+        {result?.has_update && (
+          <div
+            className="p-3 rounded-xl space-y-2.5"
+            style={{ background: 'var(--v-surface)', border: '1px solid var(--v-border-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-medium text-xs" style={{ color: 'var(--v-text)' }}>
+                {result.release_name}
+              </div>
+              {result.asset_name && (
+                <span className="text-[10.5px] font-mono" style={{ color: 'var(--v-text-muted)' }}>
+                  {result.asset_name}
+                  {result.asset_size ? ` (${formatBytes(result.asset_size)})` : ''}
+                </span>
+              )}
+            </div>
+
+            {result.sha256 && (
+              <div
+                className="flex items-center gap-1.5 text-[10.5px]"
+                style={{ color: 'var(--v-text-muted)' }}
+              >
+                <ShieldCheck size={12} style={{ color: '#10b981' }} />
+                <span>下载完成后将自动执行 SHA-256 完整性校验</span>
+              </div>
+            )}
+
+            {result.release_notes && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setNotesExpanded((v) => !v)}
+                  className="text-[11px] flex items-center gap-1 cursor-pointer mb-1"
+                  style={{ color: 'var(--v-accent-text)' }}
+                >
+                  {notesExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                  {notesExpanded ? '收起更新说明' : '查看更新说明'}
+                </button>
+                {notesExpanded && (
+                  <div
+                    className="max-h-32 overflow-y-auto p-2.5 rounded-lg text-[11px] whitespace-pre-wrap leading-relaxed select-text"
+                    style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+                  >
+                    {result.release_notes}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Download Progress */}
+            {downloading && progress && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
+                  <span>
+                    {progress.stage === 'verifying'
+                      ? '正在校验安装包完整性...'
+                      : `正在下载 ${formatBytes(progress.downloaded_bytes)}${
+                          progress.total_bytes ? ` / ${formatBytes(progress.total_bytes)}` : ''
+                        }`}
+                  </span>
+                  <span className="font-mono">{Math.round(progress.percent)}%</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--v-input-bg)' }}>
+                  <div
+                    className="h-full rounded-full transition-all duration-150"
+                    style={{
+                      width: `${Math.max(3, Math.min(100, progress.percent))}%`,
+                      background: 'var(--v-accent)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Ready / Action Buttons */}
+            <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+              <div className="flex items-center gap-2">
+                {downloadedPath ? (
+                  <button
+                    type="button"
+                    onClick={() => void updater.installNow()}
+                    className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                    style={{ background: '#10b981' }}
+                  >
+                    <CheckCircle2 size={12} />
+                    立即安装并重启
+                  </button>
+                ) : downloading ? (
+                  <button
+                    type="button"
+                    onClick={() => void updater.cancelDownload()}
+                    className="px-3 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                    style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+                  >
+                    <X size={12} />
+                    取消下载
+                  </button>
+                ) : result.download_url ? (
+                  <button
+                    type="button"
+                    onClick={() => void updater.startDownload()}
+                    className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                    style={{ background: 'var(--v-accent)' }}
+                  >
+                    <Download size={12} />
+                    下载更新包
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(result.release_url)}
+                  className="px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1 cursor-pointer"
+                  style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+                >
+                  <ExternalLink size={11} />
+                  发行页
+                </button>
+              </div>
+
+              {!downloadedPath && !downloading && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextIgnored = isIgnored ? '' : result.latest_version;
+                    onSaveSettings({ ignored_update_version: nextIgnored });
+                    onToast(
+                      nextIgnored ? `已忽略 v${nextIgnored} 更新提醒` : '已恢复该版本的更新提醒',
+                      'info'
+                    );
+                  }}
+                  className="text-[11px] cursor-pointer hover:underline"
+                  style={{ color: 'var(--v-text-muted)' }}
+                >
+                  {isIgnored ? '取消忽略' : '忽略此版本'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div
+          className="pt-2.5 flex items-center justify-between gap-2"
+          style={{ borderTop: '1px solid var(--v-border-subtle)' }}
+        >
+          <div>
+            <div className="font-medium">启动时自动检查更新</div>
+            <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+              应用启动后在后台静默检查新版本，不打断当前工作
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onSaveSettings({ auto_check_updates: !settings.auto_check_updates })}
+            className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer shrink-0"
+            style={{ background: settings.auto_check_updates ? 'var(--v-accent)' : '#71717a' }}
+          >
+            {settings.auto_check_updates ? '已开启' : '已关闭'}
+          </button>
+        </div>
+      </div>
+
+      {/* Architecture, Privacy & Open-Source Notice */}
+      <div
+        className="p-3.5 rounded-xl space-y-2 leading-relaxed"
+        style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+      >
+        <div className="font-medium" style={{ color: 'var(--v-text)' }}>
+          架构说明与开源许可
+        </div>
+        <p className="text-[11px]">
+          VelaChat 采用本地优先（Local-First）架构，消息记录、身份密钥与媒体缓存均存储于本地设备，不依赖中心化消息服务器。客户端基于公开的 Iroh P2P 与标准 OneBot v11 协议进行通信，所连接外部节点及机器人服务的数据与内容由对应服务提供方及使用者自行负责。
+        </p>
+        <div
+          className="pt-2 flex items-center justify-between gap-2 text-[11px] flex-wrap"
+          style={{ borderTop: '1px solid var(--v-border-subtle)' }}
+        >
+          <span style={{ color: 'var(--v-text-muted)' }}>
+            开源许可：{appInfo.license} License
+          </span>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(appInfo.repo_url)}
+              className="flex items-center gap-1 cursor-pointer hover:underline"
+              style={{ color: 'var(--v-accent-text)' }}
+            >
+              GitHub 仓库
+              <ExternalLink size={11} />
+            </button>
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(appInfo.releases_url)}
+              className="flex items-center gap-1 cursor-pointer hover:underline"
+              style={{ color: 'var(--v-accent-text)' }}
+            >
+              版本历史
+              <ExternalLink size={11} />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

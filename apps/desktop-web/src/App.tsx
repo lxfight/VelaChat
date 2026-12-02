@@ -38,6 +38,7 @@ import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal
 import { GlobalContextMenuGuard } from './components/GlobalContextMenuGuard';
 import { usePanelLayout } from './hooks/usePanelLayout';
 import { useBooleanPresence, usePresence } from './hooks/usePresence';
+import { useAppUpdater } from './hooks/useAppUpdater';
 
 type ToastType = 'info' | 'success' | 'error';
 
@@ -54,6 +55,8 @@ export default function App() {
     auto_launch: false,
     start_minimized: false,
     sound_enabled: true,
+    auto_check_updates: true,
+    ignored_update_version: '',
   });
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -128,6 +131,15 @@ export default function App() {
     }
   }, []);
 
+  const updater = useAppUpdater({
+    ready,
+    autoCheckEnabled: settings.auto_check_updates,
+    ignoredVersion: settings.ignored_update_version,
+    onToast: showToast,
+  });
+  const checkUpdatesRef = useRef(updater.checkNow);
+  checkUpdatesRef.current = updater.checkNow;
+
   // Follow system light/dark mode automatically
   const [systemDark, setSystemDark] = useState(() =>
     window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -162,6 +174,10 @@ export default function App() {
       } else if (action === 'settings') {
         void refreshBlobBytes();
         setActiveModal({ kind: 'settings', tab: 'appearance' });
+      } else if (action === 'updates') {
+        void refreshBlobBytes();
+        setActiveModal({ kind: 'settings', tab: 'about' });
+        void checkUpdatesRef.current(true);
       }
     }).then((fn) => {
       if (cancelled) {
@@ -603,7 +619,7 @@ export default function App() {
         className="w-full h-full flex items-center justify-center text-xs select-none"
         style={{ background: 'var(--v-canvas)', color: 'var(--v-text-muted)' }}
       >
-        正在启动 VelaChat 核心...
+        正在初始化本地工作区...
       </div>
     );
   }
@@ -710,11 +726,17 @@ export default function App() {
               await refreshBlobBytes();
               setActiveModal({ kind: 'settings', tab: 'appearance' });
             }}
-            title="系统设置 (Ctrl+,)"
-            className="v-pressable w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer hover:bg-black/5"
+            title={updater.hasUnignoredUpdate ? '系统设置（发现新版本）(Ctrl+,)' : '系统设置 (Ctrl+,)'}
+            className="v-pressable relative w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer hover:bg-black/5"
             style={{ color: 'var(--v-text-sec)' }}
           >
             <Settings size={20} />
+            {updater.hasUnignoredUpdate && (
+              <span
+                className="v-rxn-pill absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
+                style={{ background: 'var(--v-accent)' }}
+              />
+            )}
           </button>
         </aside>
 
@@ -841,6 +863,7 @@ export default function App() {
             profile={profile}
             settings={settings}
             onUpdateSettings={setSettings}
+            updater={updater}
             currentConv={currentConv}
             currentMembers={currentConv ? membersByGroup[currentConv.id] || [] : []}
             currentAnnouncements={currentConv ? announcementsByGroup[currentConv.id] || [] : []}

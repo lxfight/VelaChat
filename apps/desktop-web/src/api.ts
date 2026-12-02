@@ -2,7 +2,16 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import type { BlobUploadDto, ChatMessage, GroupMember, InitialSnapshotDto, UserProfile } from './types';
+import type {
+  AppInfoDto,
+  BlobUploadDto,
+  ChatMessage,
+  GroupMember,
+  InitialSnapshotDto,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
+  UserProfile,
+} from './types';
 
 export async function getSnapshot(): Promise<InitialSnapshotDto> {
   return invoke<InitialSnapshotDto>('get_snapshot');
@@ -104,7 +113,7 @@ export async function subscribeCoreEvents(handler: (ev: Record<string, unknown>)
   });
 }
 
-export type TrayNavAction = 'chat' | 'bots' | 'settings';
+export type TrayNavAction = 'chat' | 'bots' | 'settings' | 'updates';
 
 export async function subscribeTrayActions(handler: (action: TrayNavAction) => void): Promise<UnlistenFn> {
   return listen<TrayNavAction>('vela://tray-action', (event) => {
@@ -114,6 +123,44 @@ export async function subscribeTrayActions(handler: (action: TrayNavAction) => v
 
 export async function subscribeFocusConversation(handler: (conversationId: string) => void): Promise<UnlistenFn> {
   return listen<string>('vela://focus-conversation', (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function getAppInfo(): Promise<AppInfoDto> {
+  return invoke<AppInfoDto>('get_app_info');
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>('check_for_updates');
+}
+
+export async function downloadUpdate(params: {
+  downloadUrl: string;
+  assetName: string;
+  expectedSha256?: string | null;
+}): Promise<string> {
+  return invoke<string>('download_update', {
+    downloadUrl: params.downloadUrl,
+    assetName: params.assetName,
+    expectedSha256: params.expectedSha256 ?? null,
+  });
+}
+
+export async function cancelUpdateDownload(): Promise<void> {
+  await invoke('cancel_update_download');
+}
+
+export async function installDownloadedUpdate(downloadedPath?: string | null): Promise<void> {
+  await invoke('install_downloaded_update', {
+    downloadedPath: downloadedPath ?? null,
+  });
+}
+
+export async function subscribeUpdateProgress(
+  handler: (progress: UpdateDownloadProgress) => void
+): Promise<UnlistenFn> {
+  return listen<UpdateDownloadProgress>('vela://update-progress', (event) => {
     handler(event.payload);
   });
 }
@@ -136,8 +183,12 @@ export async function pickSaveFilePath(defaultPath: string): Promise<string | nu
 
 export async function openExternalUrl(url: string): Promise<void> {
   try {
-    await openUrl(url);
+    await invoke('open_external_url', { url });
   } catch {
-    window.open(url, '_blank');
+    try {
+      await openUrl(url);
+    } catch {
+      window.open(url, '_blank');
+    }
   }
 }
