@@ -16,7 +16,7 @@ use vela_protocol::{
 };
 
 use crate::notify;
-use crate::platform_win::{
+use crate::platform::{
     WinMenuThemeMode, apply_windows_chrome_colors, apply_windows_menu_theme, sync_auto_launch,
 };
 use crate::updater::{AppInfoDto, UpdaterState};

@@ -10,6 +10,9 @@ interface TitlebarProps {
 export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
   const win = getCurrentWindow();
   const [maximized, setMaximized] = useState(false);
+  const isMac =
+    typeof navigator !== 'undefined' &&
+    (/Mac/i.test(navigator.platform) || /Macintosh|Mac OS X/i.test(navigator.userAgent));
 
   useEffect(() => {
     let cancelled = false;
@@ -54,6 +57,58 @@ export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
     }
     void win.close();
   };
+
+  if (isMac) {
+    return (
+      <div
+        data-tauri-drag-region
+        onDoubleClick={handleToggleMaximize}
+        className="h-9 shrink-0 flex items-center justify-between px-3.5 select-none"
+        style={{
+          background: 'var(--v-titlebar)',
+          borderBottom: '1px solid var(--v-border-subtle)',
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleClose}
+            title={closeToTray ? '最小化到菜单栏' : '退出 VelaChat'}
+            className="w-3 h-3 rounded-full cursor-pointer transition hover:brightness-90"
+            style={{ background: '#ff5f57', border: '0.5px solid rgba(0,0,0,0.16)' }}
+          />
+          <button
+            type="button"
+            onClick={handleMinimize}
+            title="最小化"
+            className="w-3 h-3 rounded-full cursor-pointer transition hover:brightness-90"
+            style={{ background: '#febc2e', border: '0.5px solid rgba(0,0,0,0.16)' }}
+          />
+          <button
+            type="button"
+            onClick={handleToggleMaximize}
+            title={maximized ? '向下还原' : '最大化'}
+            className="w-3 h-3 rounded-full cursor-pointer transition hover:brightness-90"
+            style={{ background: '#28c840', border: '0.5px solid rgba(0,0,0,0.16)' }}
+          />
+        </div>
+
+        <div data-tauri-drag-region className="flex items-center gap-2 pointer-events-none">
+          <img
+            src={appIcon}
+            alt="VelaChat"
+            className="w-[18px] h-[18px] object-contain shrink-0"
+            draggable={false}
+          />
+          <span className="text-xs font-medium" style={{ color: 'var(--v-text-sec)' }}>
+            VelaChat
+          </span>
+        </div>
+
+        <div className="w-12" />
+      </div>
+    );
+  }
 
   return (
     <div

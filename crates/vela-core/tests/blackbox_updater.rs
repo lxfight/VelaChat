@@ -73,9 +73,51 @@ async fn start_mock_github_server(installer_bytes: Vec<u8>) -> (String, String) 
                             "browser_download_url": format!("{}/download/setup.exe", st.base_url)
                         },
                         {
+                            "name": "VelaChat_0.2.0_aarch64.dmg",
+                            "size": 4000,
+                            "browser_download_url": format!("{}/download/mac-arm64.dmg", st.base_url)
+                        },
+                        {
+                            "name": "VelaChat_0.2.0_x64.dmg",
+                            "size": 4100,
+                            "browser_download_url": format!("{}/download/mac-x64.dmg", st.base_url)
+                        },
+                        {
+                            "name": "vela-chat_0.2.0_amd64.AppImage",
+                            "size": 5000,
+                            "browser_download_url": format!("{}/download/linux-x64.AppImage", st.base_url)
+                        },
+                        {
+                            "name": "vela-chat_0.2.0_aarch64.AppImage",
+                            "size": 5100,
+                            "browser_download_url": format!("{}/download/linux-arm64.AppImage", st.base_url)
+                        },
+                        {
+                            "name": "vela-headless-aarch64-unknown-linux-gnu",
+                            "size": 3000,
+                            "browser_download_url": format!("{}/download/headless-arm64", st.base_url)
+                        },
+                        {
                             "name": "SHA256SUMS.txt",
                             "size": st.sha256_sums_body.len(),
                             "browser_download_url": format!("{}/download/SHA256SUMS.txt", st.base_url)
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/repos/lxfight/WinX64Only/releases/latest",
+            get(|State(st): State<Arc<MockReleaseServerState>>| async move {
+                Json(json!({
+                    "tag_name": "v0.2.0",
+                    "name": "VelaChat v0.2.0",
+                    "body": "Windows x64 release",
+                    "assets": [
+                        {
+                            "name": "VelaChat_0.2.0_x64-setup.exe",
+                            "size": st.installer_bytes.len(),
+                            "browser_download_url": format!("{}/download/setup.exe", st.base_url)
                         }
                     ]
                 }))
@@ -163,6 +205,80 @@ async fn bb_updater_01_github_releases_semver_download_and_sha256() {
     );
     assert_eq!(res.sha256.as_deref(), Some(expected_sha256.as_str()));
     assert!(res.release_notes.contains("In-app update support"));
+
+    // 3c. Cross-platform & ARM64 asset matching matrix
+    let mac_arm = check_for_updates_from_url(
+        "0.1.0",
+        &format!("{base_url}/repos/lxfight/VelaChat/releases/latest"),
+        "macos",
+        "aarch64",
+    )
+    .await
+    .expect("macos arm64 check");
+    assert_eq!(mac_arm.asset_name.as_deref(), Some("VelaChat_0.2.0_aarch64.dmg"));
+
+    let mac_x64 = check_for_updates_from_url(
+        "0.1.0",
+        &format!("{base_url}/repos/lxfight/VelaChat/releases/latest"),
+        "macos",
+        "x86_64",
+    )
+    .await
+    .expect("macos x64 check");
+    assert_eq!(mac_x64.asset_name.as_deref(), Some("VelaChat_0.2.0_x64.dmg"));
+
+    let linux_arm = check_for_updates_from_url(
+        "0.1.0",
+        &format!("{base_url}/repos/lxfight/VelaChat/releases/latest"),
+        "linux",
+        "aarch64",
+    )
+    .await
+    .expect("linux arm64 check");
+    assert_eq!(
+        linux_arm.asset_name.as_deref(),
+        Some("vela-chat_0.2.0_aarch64.AppImage")
+    );
+
+    let linux_x64 = check_for_updates_from_url(
+        "0.1.0",
+        &format!("{base_url}/repos/lxfight/VelaChat/releases/latest"),
+        "linux",
+        "x86_64",
+    )
+    .await
+    .expect("linux x64 check");
+    assert_eq!(
+        linux_x64.asset_name.as_deref(),
+        Some("vela-chat_0.2.0_amd64.AppImage")
+    );
+
+    // Windows ARM64 prefers native arm64 when present, and falls back to x64 when only x64 is published
+    let win_arm_native = check_for_updates_from_url(
+        "0.1.0",
+        &format!("{base_url}/repos/lxfight/VelaChat/releases/latest"),
+        "windows",
+        "aarch64",
+    )
+    .await
+    .expect("windows arm64 native check");
+    assert_eq!(
+        win_arm_native.asset_name.as_deref(),
+        Some("VelaChat_0.2.0_arm64-setup.exe")
+    );
+
+    let win_arm_fallback = check_for_updates_from_url(
+        "0.1.0",
+        &format!("{base_url}/repos/lxfight/WinX64Only/releases/latest"),
+        "windows",
+        "aarch64",
+    )
+    .await
+    .expect("windows arm64 fallback check");
+    assert_eq!(
+        win_arm_fallback.asset_name.as_deref(),
+        Some("VelaChat_0.2.0_x64-setup.exe")
+    );
 
     assert_eq!(
         parse_sha256_for_file(

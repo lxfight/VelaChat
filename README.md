@@ -35,9 +35,20 @@ VelaChat 是一款采用 **Rust + Tauri v2 + React 19** 构建的现代化桌面
 - **本地存储与全文检索**：基于 SQLite WAL + FTS5 实现高性能本地消息持久化与全局历史检索，配合内容寻址 Blob 缓存与 LRU 自动清理策略。
 
 ### 原生桌面体验与应用更新
-- **桌面集成**：支持单实例互斥唤醒、Windows 11 深/浅色主题同步、自定义托盘菜单与未读角标、可点击直达会话的系统通知、柔和提示音、开机自启与静默托盘驻留。
-- **应用内更新**：对接 GitHub Releases，支持后台静默检查更新、更新说明预览、流式进度下载、SHA-256 完整性校验与一键启动安装程序。
-- **无界面守护端（`vela-headless`）**：提供轻量级命令行节点，可部署于服务器保持群组同步与机器人在线。
+- **跨平台桌面集成**：支持 **Windows、macOS（Apple Silicon / Intel）与 Linux（x64 / ARM64）**，内置单实例互斥唤醒、系统托盘菜单与未读角标、系统原生通知、柔和提示音、开机自启与静默驻留。
+- **应用内更新**：对接 GitHub Releases，支持按操作系统与 CPU 架构自动匹配安装包（含 macOS Universal 与 Windows ARM64 兼容回退）、后台静默检查、更新说明预览、流式进度下载、SHA-256 完整性校验与一键安装引导。
+- **无界面守护端（`vela-headless`）**：提供轻量级命令行节点（支持 Linux x64 / ARM64），可部署于云服务器或树莓派保持群组同步与机器人常在线。
+
+---
+
+## 平台与架构支持矩阵
+
+| 操作系统 | CPU 架构 | 发布格式 | 说明 |
+|---|---|---|---|
+| **Windows 10/11** | `x86_64` | NSIS (`.exe`) / MSI (`.msi`) | 完整支持 WinRT 可点击通知、Win11 主题同步、单实例与开机自启 |
+| **Windows 11 ARM** | `aarch64` | 兼容 `x64` 安装包 | 通过 Windows Prism 无缝运行，应用内更新自动兼容回退 |
+| **macOS 10.15+** | `aarch64` (Apple Silicon) / `x86_64` (Intel) | `.dmg` | 适配 macOS 标题栏与 `Cmd` 快捷键、LaunchAgent 自启与 Unix Socket 单实例 |
+| **Linux** | `x86_64` / `aarch64` (ARM64) | `.AppImage` / `.deb` / `.rpm` + `vela-headless` | 支持 XDG autostart、Unix Socket 单实例与 ARM64 树莓派/服务器部署 |
 
 ### 开放机器人协议（OneBot v11）
 - 原生实现标准 **OneBot v11** 协议网关，支持反向 WebSocket、正向 WebSocket 与 HTTP 上报模式，内置多实例管理、流式消息输出、循环防护路由、本地媒体代理以及实时协议调试工作台。
@@ -88,14 +99,14 @@ cargo run -p vela-desktop
 cargo build --release -p vela-desktop
 ```
 
-### 打包 Windows 安装包（NSIS / MSI）
+### 打包跨平台安装包
 
 ```bash
 cd crates/vela-desktop
 cargo tauri build
 ```
 
-打包产物位于 `target/release/bundle/nsis/` 与 `target/release/bundle/msi/`。推送符合 `v*.*.*` 格式的 Git Tag 时，[release.yml](.github/workflows/release.yml) 会自动构建安装包并生成 `SHA256SUMS.txt` 发布至 GitHub Releases。
+根据当前宿主平台自动输出 Windows（`nsis/`、`msi/`）、macOS（`dmg/`）或 Linux（`appimage/`、`deb/`、`rpm/`）安装包。推送符合 `v*.*.*` 格式的 Git Tag 时，[release.yml](.github/workflows/release.yml) 会自动构建 Windows x64、macOS ARM64/x64、Linux x64/ARM64 全平台安装包与 `vela-headless`，并生成统一的 `SHA256SUMS.txt` 发布至 GitHub Releases。
 
 ### 质量门禁与纯黑盒测试
 

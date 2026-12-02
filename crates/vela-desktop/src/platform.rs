@@ -347,7 +347,169 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+mod imp {
+    use std::io::Write;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::WinMenuThemeMode;
+
+    fn socket_path() -> PathBuf {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !runtime_dir.trim().is_empty()
+        {
+            return PathBuf::from(runtime_dir).join("io.velachat.desktop.sock");
+        }
+        let user = std::env::var("USER")
+            .unwrap_or_else(|_| "user".to_string())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect::<String>();
+        std::env::temp_dir().join(format!("io.velachat.desktop-{user}.sock"))
+    }
+
+    pub struct SingleInstanceGuard {
+        listener: Mutex<Option<UnixListener>>,
+        path: PathBuf,
+    }
+
+    impl SingleInstanceGuard {
+        pub fn acquire_or_wakeup() -> Option<Self> {
+            let path = socket_path();
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                let _ = stream.write_all(b"WAKE");
+                return None;
+            }
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).ok();
+            Some(Self {
+                listener: Mutex::new(listener),
+                path,
+            })
+        }
+
+        pub fn spawn_wakeup_listener<F>(&self, on_wakeup: F)
+        where
+            F: Fn() + Send + 'static,
+        {
+            let listener = self.listener.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(listener) = listener {
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        drop(stream);
+                        on_wakeup();
+                    }
+                });
+            }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    pub fn apply_windows_chrome_colors(_window: &tauri::WebviewWindow, _dark: bool) {}
+    pub fn apply_windows_menu_theme(_mode: WinMenuThemeMode) {}
+    pub fn ensure_aumid_registered() {}
+
+    #[cfg(target_os = "macos")]
+    pub fn sync_auto_launch(enabled: bool, start_minimized: bool) -> Result<(), String> {
+        let home = std::env::var("HOME").map_err(|e| format!("无法获取用户主目录: {e}"))?;
+        let agents_dir = PathBuf::from(home).join("Library/LaunchAgents");
+        let plist_path = agents_dir.join("io.velachat.desktop.plist");
+
+        if !enabled {
+            let _ = std::fs::remove_file(&plist_path);
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+        let exe_escaped = xml_escape(&exe.to_string_lossy());
+        let extra_arg = if start_minimized {
+            "\n        <string>--minimized</string>"
+        } else {
+            ""
+        };
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.velachat.desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>{extra_arg}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#
+        );
+
+        std::fs::create_dir_all(&agents_dir).map_err(|e| format!("创建 LaunchAgents 目录失败: {e}"))?;
+        std::fs::write(&plist_path, plist).map_err(|e| format!("写入 macOS 自启动项失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn xml_escape(raw: &str) -> String {
+        raw.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn sync_auto_launch(enabled: bool, start_minimized: bool) -> Result<(), String> {
+        let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .ok_or_else(|| "无法定位 XDG 配置目录".to_string())?;
+        let autostart_dir = config_dir.join("autostart");
+        let desktop_path = autostart_dir.join("io.velachat.desktop.desktop");
+
+        if !enabled {
+            let _ = std::fs::remove_file(&desktop_path);
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+        let exe_str = exe.to_string_lossy().replace('"', "\\\"");
+        let exec_line = if start_minimized {
+            format!("\"{exe_str}\" --minimized")
+        } else {
+            format!("\"{exe_str}\"")
+        };
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=VelaChat\nComment=Local-first P2P & OneBot v11 Instant Messenger\nExec={exec_line}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        );
+
+        std::fs::create_dir_all(&autostart_dir)
+            .map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
+        std::fs::write(&desktop_path, entry).map_err(|e| format!("写入 Linux 自启动项失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn sync_auto_launch(_enabled: bool, _start_minimized: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
 mod imp {
     use super::WinMenuThemeMode;
 

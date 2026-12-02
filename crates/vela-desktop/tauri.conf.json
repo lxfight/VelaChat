@@ -28,7 +28,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": "all",
     "publisher": "VelaChat",
     "category": "SocialNetworking",
     "shortDescription": "VelaChat — P2P & OneBot v11 Desktop IM",
@@ -38,6 +38,7 @@
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.png",
       "icons/icon.ico"
     ],
@@ -53,6 +54,14 @@
       },
       "wix": {
         "language": ["zh-CN", "en-US"]
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.15"
+    },
+    "linux": {
+      "deb": {
+        "section": "net"
       }
     }
   }

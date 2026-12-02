@@ -1,9 +1,12 @@
 //! Native desktop notifications with do-not-disturb suppression and click-to-focus routing.
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
+#[cfg(target_os = "windows")]
+use tauri::Emitter;
 use vela_core::VelaCore;
 use vela_protocol::UserPresence;
 
+#[cfg(target_os = "windows")]
 use crate::tray;
 
 /// Returns whether a native OS notification should be shown for `conversation_id`.
@@ -59,7 +62,7 @@ pub fn show_clickable_notification(
                     .show()
             };
 
-            if show_with(crate::platform_win::VELA_AUMID, app.clone(), conversation_id.clone())
+            if show_with(crate::platform::VELA_AUMID, app.clone(), conversation_id.clone())
                 .is_err()
             {
                 let _ = show_with(

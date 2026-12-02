@@ -194,18 +194,54 @@ pub fn parse_sha256_for_file(checksum_text: &str, filename: &str) -> Option<Stri
     None
 }
 
-fn arch_compatible(lower_name: &str, target_arch: &str) -> bool {
+fn arch_score(lower_name: &str, target_os: &str, target_arch: &str) -> Option<u32> {
+    let mentions_universal = lower_name.contains("universal");
     let mentions_arm64 = lower_name.contains("arm64") || lower_name.contains("aarch64");
     let mentions_x64 =
         lower_name.contains("x64") || lower_name.contains("x86_64") || lower_name.contains("amd64");
     let mentions_x86 =
         (lower_name.contains("x86") && !lower_name.contains("x86_64")) || lower_name.contains("i686");
 
+    if mentions_universal && target_os == "macos" {
+        return Some(30);
+    }
+
     match target_arch {
-        "x86_64" => !mentions_arm64 && !mentions_x86,
-        "aarch64" => !mentions_x64 && !mentions_x86,
-        "x86" => !mentions_x64 && !mentions_arm64,
-        _ => true,
+        "x86_64" => {
+            if mentions_arm64 || mentions_x86 {
+                None
+            } else if mentions_x64 {
+                Some(50)
+            } else {
+                Some(20)
+            }
+        }
+        "aarch64" => {
+            if mentions_arm64 {
+                Some(50)
+            } else if mentions_x64 {
+                // Windows 11 ARM64 seamlessly runs x64 installers via Prism when no native arm64 build is published.
+                if target_os == "windows" {
+                    Some(10)
+                } else {
+                    None
+                }
+            } else if mentions_x86 {
+                None
+            } else {
+                Some(20)
+            }
+        }
+        "x86" => {
+            if mentions_x64 || mentions_arm64 {
+                None
+            } else if mentions_x86 {
+                Some(50)
+            } else {
+                Some(20)
+            }
+        }
+        _ => Some(20),
     }
 }
 
@@ -214,20 +250,25 @@ fn select_platform_asset<'a>(
     target_os: &str,
     target_arch: &str,
 ) -> Option<&'a GitHubAsset> {
-    let candidates: Vec<&GitHubAsset> = assets
+    let candidates: Vec<(&GitHubAsset, u32)> = assets
         .iter()
-        .filter(|a| {
+        .filter_map(|a| {
             let lower = a.name.to_ascii_lowercase();
-            !lower.ends_with(".sha256")
-                && !lower.ends_with(".sig")
-                && !lower.ends_with(".txt")
-                && !lower.ends_with(".json")
-                && !lower.ends_with(".pdb")
-                && arch_compatible(&lower, target_arch)
+            if lower.ends_with(".sha256")
+                || lower.ends_with(".sig")
+                || lower.ends_with(".txt")
+                || lower.ends_with(".json")
+                || lower.ends_with(".pdb")
+                || lower.contains("headless")
+            {
+                return None;
+            }
+            let arch_bonus = arch_score(&lower, target_os, target_arch)?;
+            Some((a, arch_bonus))
         })
         .collect();
 
-    let score = |a: &GitHubAsset| -> Option<u32> {
+    let format_score = |a: &GitHubAsset| -> Option<u32> {
         let lower = a.name.to_ascii_lowercase();
         match target_os {
             "windows" => {
@@ -269,7 +310,7 @@ fn select_platform_asset<'a>(
 
     candidates
         .into_iter()
-        .filter_map(|a| score(a).map(|s| (s, a)))
+        .filter_map(|(a, arch_bonus)| format_score(a).map(|fmt| (arch_bonus * 10 + fmt, a)))
         .max_by_key(|(s, _)| *s)
         .map(|(_, a)| a)
 }

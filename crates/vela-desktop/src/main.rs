@@ -2,7 +2,7 @@
 
 mod commands;
 mod notify;
-mod platform_win;
+mod platform;
 mod tray;
 mod updater;
 
@@ -14,7 +14,7 @@ use vela_core::{CoreConfig, VelaCore};
 use vela_protocol::{MessageSegment, MessageStatus, UiEvent};
 
 use crate::commands::AppState;
-use crate::platform_win::{
+use crate::platform::{
     SingleInstanceGuard, WinMenuThemeMode, apply_windows_chrome_colors, apply_windows_menu_theme,
     ensure_aumid_registered, sync_auto_launch,
 };
