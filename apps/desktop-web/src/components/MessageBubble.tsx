@@ -169,11 +169,6 @@ export function MessageBubble({
       className={`msg-row w-full min-w-0 flex items-end gap-2 ${isMe ? 'justify-end' : 'justify-start'} ${
         isFirstInGroup ? 'mt-2.5' : 'mt-[3px]'
       } ${isHighlighted ? 'msg-jump-flash' : ''}`}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        onOpenContextMenu(m, e.clientX, e.clientY);
-      }}
     >
       {/* Telegram Group Peer Avatar: Bottom-aligned on the LAST message in a consecutive group; Self has NO avatar */}
       {!isMe && isGroup && (
@@ -199,10 +194,15 @@ export function MessageBubble({
         </div>
       )}
 
-      {/* Clean Telegram Message Bubble (Double-click to reply, Right-click for reactions & menu) */}
+      {/* Clean Telegram Message Bubble (Double-click to reply, Right-click on bubble ONLY for reactions & menu) */}
       <div
         onDoubleClick={() => {
           if (!isRecalled && !isStreaming) onReply(m);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenContextMenu(m, e.clientX, e.clientY);
         }}
         className={`relative min-w-0 max-w-[78%] ${
           animateEnter ? (isMe ? 'v-msg-enter-self' : 'v-msg-enter-peer') : ''

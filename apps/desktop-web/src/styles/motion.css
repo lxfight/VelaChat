@@ -373,19 +373,17 @@ body[data-resizing] .v-panel-smooth {
   overflow: hidden;
 }
 
-/* ---- View Cross-Fade ---- */
+/* ---- View Cross-Fade (Opacity-only so it NEVER creates a fixed-positioning containing block!) ---- */
 @keyframes vViewFadeIn {
   from {
-    opacity: 0.55;
-    transform: translateY(3px);
+    opacity: 0.6;
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 .v-view-enter {
-  animation: vViewFadeIn 160ms var(--v-ease-out) both;
+  animation: vViewFadeIn 150ms var(--v-ease-out);
 }
 
 /* ---- Send Button Spring Ready State ---- */

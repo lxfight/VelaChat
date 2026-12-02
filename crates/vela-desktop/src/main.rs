@@ -325,6 +325,64 @@ async fn test_notification() -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) {
+    apply_windows_chrome_colors(&window, dark);
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_chrome_colors(window: &tauri::WebviewWindow, dark: bool) {
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    // Exact BGR COLORREF matching CSS `--v-titlebar`:
+    // Light `#ebecef` -> 0x00efeceb, Dark `#17212b` -> 0x002b2117
+    let caption_color: u32 = if dark { 0x002b_2117 } else { 0x00ef_eceb };
+    let border_color: u32 = DWMWA_COLOR_NONE;
+    let dark_flag: i32 = if dark { 1 } else { 0 };
+
+    if let Ok(hwnd) = window.hwnd() {
+        let raw_hwnd = hwnd.0 as *mut c_void;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_flag as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_color as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_color as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_windows_chrome_colors(_window: &tauri::WebviewWindow, _dark: bool) {}
+
 fn send_native_notification(title: &str, body: &str) {
     let title = title.to_string();
     let body = body.to_string();
@@ -423,9 +481,17 @@ fn main() {
             open_blob_file,
             total_blob_bytes,
             test_notification,
+            sync_window_theme,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            if let Some(win) = app.get_webview_window("main") {
+                let is_dark = core
+                    .load_settings()
+                    .map(|s| s.theme_mode == "dark")
+                    .unwrap_or(false);
+                apply_windows_chrome_colors(&win, is_dark);
+            }
             if let Err(err) = setup_tray(&handle) {
                 tracing::warn!("system tray init failed: {err}");
             }

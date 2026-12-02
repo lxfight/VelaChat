@@ -18,6 +18,7 @@ import {
   listMessages,
   listMessagesBefore,
   subscribeCoreEvents,
+  syncWindowTheme,
   totalBlobBytes,
 } from './api';
 import { EntityRegistry } from './entities';
@@ -28,6 +29,7 @@ import { BotWorkbench } from './components/BotWorkbench';
 import { HistoryModal } from './components/HistoryModal';
 import { Modals, type ActiveModal } from './components/Modals';
 import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal';
+import { GlobalContextMenuGuard } from './components/GlobalContextMenuGuard';
 import { usePanelLayout } from './hooks/usePanelLayout';
 import { useBooleanPresence, usePresence } from './hooks/usePresence';
 
@@ -112,6 +114,11 @@ export default function App() {
 
   const effectiveTheme =
     settings.theme_mode === 'system' ? (systemDark ? 'dark' : 'light') : settings.theme_mode;
+
+  // Keep native Windows 11 DWM border/caption colors synced to active Light/Dark theme
+  useEffect(() => {
+    void syncWindowTheme(effectiveTheme === 'dark');
+  }, [effectiveTheme]);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+,, Ctrl+1, Ctrl+2, Esc)
   useEffect(() => {
@@ -390,7 +397,8 @@ export default function App() {
     return (
       <div
         data-theme={effectiveTheme}
-        className="w-full h-full flex items-center justify-center text-xs"
+        onContextMenu={(e) => e.preventDefault()}
+        className="w-full h-full flex items-center justify-center text-xs select-none"
         style={{ background: 'var(--v-canvas)', color: 'var(--v-text-muted)' }}
       >
         正在启动 VelaChat 核心...
@@ -652,6 +660,8 @@ export default function App() {
           {renderedToast.msg}
         </div>
       )}
+      {/* Global Native Desktop Context Menu Guard (Disables WebView Browser Context Menu) */}
+      <GlobalContextMenuGuard onToast={showToast} />
     </div>
   );
 }

@@ -86,6 +86,14 @@ export async function testNotification(): Promise<void> {
   return invoke('test_notification');
 }
 
+export async function syncWindowTheme(dark: boolean): Promise<void> {
+  try {
+    await invoke('sync_window_theme', { dark });
+  } catch {
+    // ignore outside Tauri runtime
+  }
+}
+
 export async function subscribeCoreEvents(handler: (ev: Record<string, unknown>) => void): Promise<UnlistenFn> {
   return listen<Record<string, unknown>>('vela://event', (event) => {
     handler(event.payload);

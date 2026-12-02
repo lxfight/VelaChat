@@ -291,7 +291,7 @@ export function ChatView({
     prevConvIdRef.current = selectedConvId;
   }, [selectedConvId]);
 
-  // Global click dismisses popovers
+  // Global click, Escape, or right-click elsewhere dismisses popovers
   useEffect(() => {
     const closeAll = () => {
       setShowPlusMenu(false);
@@ -300,8 +300,17 @@ export function ChatView({
       setShowCardEdit(false);
       setCtxMenu(null);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeAll();
+    };
     window.addEventListener('click', closeAll);
-    return () => window.removeEventListener('click', closeAll);
+    window.addEventListener('contextmenu', closeAll, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', closeAll);
+      window.removeEventListener('contextmenu', closeAll, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   // Sidebar FTS5 search
@@ -2235,23 +2244,43 @@ export function ChatView({
       )}
 
       {/* Right-Click Context Menu (Conversations & Telegram-style Message Reaction Pill + Menu) */}
-      {ctxMenu && (
+      {ctxMenu && (() => {
+        const showRxnBar =
+          ctxMenu.kind === 'msg' &&
+          ctxMenu.msg.status !== 'recalled' &&
+          ctxMenu.msg.status !== 'streaming';
+        const menuW = showRxnBar ? 228 : 176;
+        const menuH =
+          ctxMenu.kind === 'conv'
+            ? 248
+            : showRxnBar
+            ? ctxMenu.msg.sender_id === profile.id
+              ? 206
+              : 174
+            : 112;
+        const flipX = ctxMenu.x + menuW > window.innerWidth - 8;
+        const flipY = ctxMenu.y + menuH > window.innerHeight - 8;
+        const left = flipX
+          ? Math.max(8, ctxMenu.x - menuW)
+          : Math.max(8, ctxMenu.x);
+        const top = flipY
+          ? Math.max(8, ctxMenu.y - menuH)
+          : Math.max(8, ctxMenu.y);
+        const origin = `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`;
+
+        return (
         <div
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
-          className="fixed z-50 flex flex-col items-start"
-          style={{
-            left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - (ctxMenu.kind === 'msg' ? 236 : 190))),
-            top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - (ctxMenu.kind === 'msg' ? 260 : 250))),
-          }}
+          className={`fixed z-50 flex flex-col ${flipX ? 'items-end' : 'items-start'}`}
+          style={{ left, top }}
         >
           {/* Telegram-style Floating Quick Reaction Pill above Message Context Menu */}
-          {ctxMenu.kind === 'msg' &&
-            ctxMenu.msg.status !== 'recalled' &&
-            ctxMenu.msg.status !== 'streaming' && (
+          {showRxnBar && ctxMenu.kind === 'msg' && (
               <div
                 className="v-rxn-bar mb-1.5 inline-flex items-center gap-0.5 px-2 py-1 rounded-full shadow-2xl"
                 style={{
+                  transformOrigin: origin,
                   background: 'var(--v-modal-bg)',
                   border: '1px solid var(--v-border)',
                 }}
@@ -2293,6 +2322,7 @@ export function ChatView({
           <div
             className="v-ctx-menu w-44 rounded-xl py-1.5 shadow-2xl text-xs"
             style={{
+              transformOrigin: origin,
               background: 'var(--v-modal-bg)',
               border: '1px solid var(--v-border)',
             }}
@@ -2475,7 +2505,8 @@ export function ChatView({
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }
