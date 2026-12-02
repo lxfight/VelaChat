@@ -56,6 +56,9 @@ pub struct BotConfig {
     pub protocol_mode: BotProtocolMode,
     /// Endpoint URL (`ws://127.0.0.1:6199/ws`) or local bind address (`127.0.0.1:5701`).
     pub ws_url: String,
+    /// Optional HTTP POST webhook target for `HttpApi` mode (e.g. `http://127.0.0.1:8080/onebot/v11/http`).
+    #[serde(default)]
+    pub http_post_url: Option<String>,
     pub access_token: Option<String>,
     pub enabled: bool,
     #[serde(default = "default_stream_enabled")]
@@ -79,6 +82,7 @@ impl BotConfig {
             avatar_blob: None,
             protocol_mode: BotProtocolMode::ReverseWs,
             ws_url: ws_url.into(),
+            http_post_url: None,
             access_token,
             enabled: true,
             stream_enabled: true,
@@ -104,6 +108,7 @@ impl BotConfig {
         self.numeric_id != other.numeric_id
             || self.protocol_mode != other.protocol_mode
             || self.ws_url != other.ws_url
+            || self.http_post_url != other.http_post_url
             || self.access_token != other.access_token
             || self.enabled != other.enabled
             || self.heartbeat_interval_ms != other.heartbeat_interval_ms

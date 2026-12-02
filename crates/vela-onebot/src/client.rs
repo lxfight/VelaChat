@@ -49,7 +49,70 @@ impl Drop for BotSessionHandle {
     }
 }
 
-/// Manages reverse WebSocket connections to multiple OneBot v11 platforms (e.g., AstrBot).
+/// Formats a `ChatMessage` into a canonical OneBot v11 `message` event JSON object.
+pub fn format_onebot_message_event(
+    self_numeric_id: i64,
+    conversation: &Conversation,
+    msg: &ChatMessage,
+    sender_card: Option<&str>,
+    sender_role: MemberRole,
+    media_base_url: Option<&str>,
+) -> Value {
+    let (ob_segments, raw_message) = to_onebot_segments(&msg.segments, media_base_url);
+    let time_secs = msg.timestamp / 1000;
+
+    match conversation.kind {
+        ConversationKind::Private => json!({
+            "time": time_secs,
+            "self_id": self_numeric_id,
+            "post_type": "message",
+            "message_type": "private",
+            "sub_type": "friend",
+            "message_id": msg.numeric_id,
+            "message_seq": msg.numeric_id,
+            "real_id": msg.numeric_id,
+            "user_id": msg.sender_numeric_id,
+            "message": ob_segments,
+            "raw_message": raw_message,
+            "font": 0,
+            "sender": {
+                "user_id": msg.sender_numeric_id,
+                "nickname": msg.sender_name,
+                "sex": "unknown",
+                "age": 0
+            }
+        }),
+        ConversationKind::Group => json!({
+            "time": time_secs,
+            "self_id": self_numeric_id,
+            "post_type": "message",
+            "message_type": "group",
+            "sub_type": "normal",
+            "message_id": msg.numeric_id,
+            "message_seq": msg.numeric_id,
+            "real_id": msg.numeric_id,
+            "group_id": conversation.numeric_id,
+            "user_id": msg.sender_numeric_id,
+            "anonymous": Value::Null,
+            "message": ob_segments,
+            "raw_message": raw_message,
+            "font": 0,
+            "sender": {
+                "user_id": msg.sender_numeric_id,
+                "nickname": msg.sender_name,
+                "card": sender_card.unwrap_or(&msg.sender_name),
+                "sex": "unknown",
+                "age": 0,
+                "area": "",
+                "level": "1",
+                "role": sender_role.as_onebot_str(),
+                "title": ""
+            }
+        }),
+    }
+}
+
+/// Manages Reverse WS, Forward WS, and HTTP API + HTTP POST sessions for multiple OneBot v11 endpoints.
 #[derive(Clone)]
 pub struct OneBotGateway {
     sessions: Arc<Mutex<HashMap<String, BotSessionHandle>>>,
@@ -127,56 +190,14 @@ impl OneBotGateway {
         sender_card: Option<&str>,
         sender_role: MemberRole,
     ) {
-        let (ob_segments, raw_message) =
-            to_onebot_segments(&msg.segments, self.media_base_url.as_deref());
-        let time_secs = msg.timestamp / 1000;
-
-        let event = match conversation.kind {
-            ConversationKind::Private => json!({
-                "time": time_secs,
-                "self_id": bot.numeric_id,
-                "post_type": "message",
-                "message_type": "private",
-                "sub_type": "friend",
-                "message_id": msg.numeric_id,
-                "user_id": msg.sender_numeric_id,
-                "message": ob_segments,
-                "raw_message": raw_message,
-                "font": 0,
-                "sender": {
-                    "user_id": msg.sender_numeric_id,
-                    "nickname": msg.sender_name,
-                    "sex": "unknown",
-                    "age": 0
-                }
-            }),
-            ConversationKind::Group => json!({
-                "time": time_secs,
-                "self_id": bot.numeric_id,
-                "post_type": "message",
-                "message_type": "group",
-                "sub_type": "normal",
-                "message_id": msg.numeric_id,
-                "group_id": conversation.numeric_id,
-                "user_id": msg.sender_numeric_id,
-                "anonymous": Value::Null,
-                "message": ob_segments,
-                "raw_message": raw_message,
-                "font": 0,
-                "sender": {
-                    "user_id": msg.sender_numeric_id,
-                    "nickname": msg.sender_name,
-                    "card": sender_card.unwrap_or(&msg.sender_name),
-                    "sex": "unknown",
-                    "age": 0,
-                    "area": "",
-                    "level": "1",
-                    "role": sender_role.as_onebot_str(),
-                    "title": ""
-                }
-            }),
-        };
-
+        let event = format_onebot_message_event(
+            bot.numeric_id,
+            conversation,
+            msg,
+            sender_card,
+            sender_role,
+            self.media_base_url.as_deref(),
+        );
         let payload = event.to_string();
         let guard = self.sessions.lock().await;
         if let Some(handle) = guard.get(&bot.id) {
@@ -360,7 +381,11 @@ fn normalize_bind_addr(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("ws://"))
         .or_else(|| trimmed.strip_prefix("wss://"))
         .unwrap_or(trimmed);
-    stripped.split('/').next().unwrap_or("127.0.0.1:5700").to_string()
+    stripped
+        .split('/')
+        .next()
+        .unwrap_or("127.0.0.1:5700")
+        .to_string()
 }
 
 async fn run_server_bot_loop(
@@ -380,6 +405,7 @@ async fn run_server_bot_loop(
         &srv_cfg,
         config.id.clone(),
         config.numeric_id,
+        config.heartbeat_interval_ms,
         Arc::clone(&callbacks),
     )
     .await
@@ -394,6 +420,20 @@ async fn run_server_bot_loop(
         }
     };
 
+    let post_url = config
+        .http_post_url
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let post_client = post_url.as_ref().map(|_| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("VelaChat-OneBot/11")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+
     callbacks.on_status_changed(config.id.clone(), BotConnectionState::Connected);
     let lifecycle = json!({
         "time": Utc::now().timestamp(),
@@ -405,14 +445,54 @@ async fn run_server_bot_loop(
     })
     .to_string();
     log_frame(&callbacks, &config.id, ProtocolDirection::Outbound, &lifecycle);
+    if let (Some(url), Some(client)) = (&post_url, &post_client) {
+        spawn_http_post_delivery(
+            client.clone(),
+            url.clone(),
+            config.numeric_id,
+            config.access_token.clone(),
+            lifecycle,
+        );
+    }
 
     while let Some(payload) = outbound_rx.recv().await {
         log_frame(&callbacks, &config.id, ProtocolDirection::Outbound, &payload);
-        server.push_event(payload);
+        server.push_event(payload.clone());
+        if let (Some(url), Some(client)) = (&post_url, &post_client) {
+            spawn_http_post_delivery(
+                client.clone(),
+                url.clone(),
+                config.numeric_id,
+                config.access_token.clone(),
+                payload,
+            );
+        }
     }
 
     server.shutdown();
     callbacks.on_status_changed(config.id.clone(), BotConnectionState::Disconnected);
+}
+
+fn spawn_http_post_delivery(
+    client: reqwest::Client,
+    url: String,
+    self_numeric_id: i64,
+    access_token: Option<String>,
+    payload: String,
+) {
+    tokio::spawn(async move {
+        let mut req = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("X-Self-ID", self_numeric_id.to_string())
+            .body(payload);
+        if let Some(tok) = access_token.as_deref().filter(|t| !t.trim().is_empty()) {
+            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+        }
+        if let Err(err) = req.send().await {
+            tracing::warn!(url = %url, "OneBot HTTP POST event delivery failed: {err}");
+        }
+    });
 }
 
 fn log_frame(

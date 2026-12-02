@@ -199,6 +199,7 @@ export interface BotEditorDraft {
   bio: string;
   protocolMode: BotProtocolMode;
   wsUrl: string;
+  httpPostUrl: string;
   accessToken: string;
   heartbeatMs: string;
   streamEnabled: boolean;
@@ -256,6 +257,7 @@ export class BotDraftMapper {
       bio: bot.bio || '',
       protocolMode: bot.protocol_mode || 'reverse_ws',
       wsUrl: bot.ws_url,
+      httpPostUrl: bot.http_post_url || '',
       accessToken: bot.access_token || '',
       heartbeatMs: String(bot.heartbeat_interval_ms || 15000),
       streamEnabled: bot.stream_enabled,
@@ -272,6 +274,7 @@ export class BotDraftMapper {
       draft.bio.trim() !== (bot.bio || '') ||
       draft.protocolMode !== (bot.protocol_mode || 'reverse_ws') ||
       (draft.wsUrl.trim() || bot.ws_url) !== bot.ws_url ||
+      draft.httpPostUrl.trim() !== (bot.http_post_url || '') ||
       (draft.accessToken.trim() || '') !== (bot.access_token || '') ||
       nextHb !== (bot.heartbeat_interval_ms || 15000) ||
       draft.streamEnabled !== bot.stream_enabled
@@ -293,6 +296,7 @@ export class BotDraftMapper {
       avatar_blob: avatarOverride ? avatarOverride.value : base.avatar_blob,
       protocol_mode: draft.protocolMode,
       ws_url: draft.wsUrl.trim() || base.ws_url,
+      http_post_url: draft.httpPostUrl.trim() ? draft.httpPostUrl.trim() : null,
       access_token: draft.accessToken.trim() ? draft.accessToken.trim() : null,
       heartbeat_interval_ms: Math.max(3000, Number(draft.heartbeatMs) || 15000),
       stream_enabled: draft.streamEnabled,

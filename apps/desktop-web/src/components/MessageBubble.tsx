@@ -9,6 +9,7 @@ import {
 } from '../types';
 import { actorAccentColor, type ResolvedActor } from '../entities';
 import { Avatar } from './Avatar';
+import { openExternalUrl } from '../api';
 import { MarkdownView } from '../markdown';
 import type { LightboxImageItem } from './ChatView';
 
@@ -93,6 +94,9 @@ export function MessageBubble({
   const replySeg = m.segments.find((s): s is Extract<MessageSegment, { type: 'reply' }> => s.type === 'reply');
   const imageSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'image' }> => s.type === 'image');
   const fileSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'file' }> => s.type === 'file');
+  const recordSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'record' }> => s.type === 'record');
+  const videoSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'video' }> => s.type === 'video');
+  const cardSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'card' }> => s.type === 'card');
   const forwardSegs = m.segments.filter((s): s is Extract<MessageSegment, { type: 'forward' }> => s.type === 'forward');
 
   const textSource = m.segments
@@ -125,6 +129,9 @@ export function MessageBubble({
     !textSource.trim() &&
     !replySeg &&
     fileSegs.length === 0 &&
+    recordSegs.length === 0 &&
+    videoSegs.length === 0 &&
+    cardSegs.length === 0 &&
     forwardSegs.length === 0 &&
     imageSegs.length > 0 &&
     rxnSummary.size === 0;
@@ -137,6 +144,9 @@ export function MessageBubble({
     !replySeg &&
     imageSegs.length === 0 &&
     fileSegs.length === 0 &&
+    recordSegs.length === 0 &&
+    videoSegs.length === 0 &&
+    cardSegs.length === 0 &&
     forwardSegs.length === 0 &&
     rxnSummary.size === 0 &&
     textSource.length > 0 &&
@@ -508,6 +518,116 @@ export function MessageBubble({
                             <Download size={12} />
                           </button>
                         </div>
+                      </div>
+                    ))}
+
+                    {/* Voice / Audio Record Players */}
+                    {recordSegs.map((rSeg, ri) => {
+                      const url = rSeg.blob_hash
+                        ? `${mediaBaseUrl}/media/${rSeg.blob_hash}`
+                        : rSeg.url || '';
+                      return (
+                        <div
+                          key={ri}
+                          className="mt-1.5 px-2.5 py-2 rounded-xl flex items-center gap-2 text-xs"
+                          style={{
+                            background: isMe
+                              ? isDark
+                                ? 'rgba(255,255,255,0.09)'
+                                : 'rgba(29, 155, 240, 0.11)'
+                              : 'var(--v-input-bg)',
+                          }}
+                        >
+                          <span className="shrink-0">🎙️</span>
+                          {url ? (
+                            <audio controls preload="metadata" src={url} className="h-8 max-w-[230px]" />
+                          ) : (
+                            <span className="opacity-75">语音消息</span>
+                          )}
+                          {rSeg.blob_hash && (
+                            <button
+                              type="button"
+                              onClick={() => onSaveBlob(rSeg.blob_hash, rSeg.filename || 'voice.mp3')}
+                              title="保存语音"
+                              className="p-1 rounded hover:bg-black/10 cursor-pointer shrink-0"
+                            >
+                              <Download size={12} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {/* Short Video Players */}
+                    {videoSegs.map((vSeg, vi) => {
+                      const url = vSeg.blob_hash
+                        ? `${mediaBaseUrl}/media/${vSeg.blob_hash}`
+                        : vSeg.url || '';
+                      return (
+                        <div key={vi} className="mt-1.5 relative">
+                          {url ? (
+                            <video
+                              controls
+                              preload="metadata"
+                              src={url}
+                              className="max-w-[320px] max-h-[260px] rounded-xl bg-black/85 block"
+                            />
+                          ) : (
+                            <div
+                              className="px-2.5 py-2 rounded-xl text-xs"
+                              style={{ background: 'var(--v-input-bg)' }}
+                            >
+                              🎬 视频消息 ({vSeg.filename || 'video.mp4'})
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {/* Rich Share / JSON / XML / Music / Location Cards */}
+                    {cardSegs.map((cSeg, ci) => (
+                      <div
+                        key={ci}
+                        onClick={() => {
+                          if (cSeg.url) void openExternalUrl(cSeg.url);
+                        }}
+                        className={`mt-1.5 p-2.5 rounded-xl border-l-[3px] text-xs space-y-1 ${
+                          cSeg.url ? 'cursor-pointer hover:opacity-90' : ''
+                        }`}
+                        style={{
+                          borderColor: 'var(--v-accent)',
+                          background: isMe
+                            ? isDark
+                              ? 'rgba(255,255,255,0.08)'
+                              : 'rgba(29, 155, 240, 0.1)'
+                            : isDark
+                            ? 'rgba(255,255,255,0.05)'
+                            : 'rgba(15, 23, 42, 0.04)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold truncate">{cSeg.title}</span>
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[9.5px] uppercase shrink-0"
+                            style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                          >
+                            {cSeg.card_type}
+                          </span>
+                        </div>
+                        {cSeg.content && (
+                          <div className="text-[11.5px] opacity-80 line-clamp-3 break-words">
+                            {cSeg.content}
+                          </div>
+                        )}
+                        {cSeg.url && (
+                          <div
+                            className="text-[10.5px] truncate flex items-center gap-1"
+                            style={{ color: 'var(--v-accent-text)' }}
+                          >
+                            <ExternalLink size={10} className="shrink-0" />
+                            <span className="truncate">{cSeg.url}</span>
+                          </div>
+                        )}
                       </div>
                     ))}
 

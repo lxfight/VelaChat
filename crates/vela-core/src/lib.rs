@@ -9,7 +9,9 @@ use tokio::sync::{Mutex, broadcast};
 use uuid::Uuid;
 use vela_onebot::{
     LocalMediaProxy, OneBotApiRequest, OneBotCallbacks, OneBotGateway, OneBotHttpWsServer,
-    parse_forward_nodes, parse_onebot_message, to_onebot_segments,
+    format_onebot_message_event, ingest_media_source_async, onebot_emoji_id_to_unicode,
+    parse_forward_nodes_async, parse_onebot_message_async, to_onebot_segments,
+    unicode_to_onebot_emoji_id,
 };
 use vela_protocol::{
     ActorProfileSync, AppCommand, AppSettings, AvatarPatch, BotConfig, BotConnectionState,
@@ -439,7 +441,7 @@ impl VelaCore {
         };
 
         let callbacks = Arc::new(CoreOneBotBridge { core: self.clone() });
-        let server = OneBotHttpWsServer::start(&config, bot_id, self_numeric_id, callbacks)
+        let server = OneBotHttpWsServer::start(&config, bot_id, self_numeric_id, 15_000, callbacks)
             .await
             .context("failed to start OneBot HTTP/Forward-WS server")?;
         let bound = server.addr().to_string();
@@ -710,6 +712,7 @@ impl VelaCore {
             message_id: message_id.to_string(),
             reactions: reactions.clone(),
         });
+        let now = Utc::now().timestamp_millis();
         let _ = self
             .inner
             .transport
@@ -718,13 +721,37 @@ impl VelaCore {
                 WireEnvelope::Reaction {
                     conversation_id: conversation_id.to_string(),
                     message_id: message_id.to_string(),
-                    user_id: me.id,
+                    user_id: me.id.clone(),
                     emoji: emoji.to_string(),
                     add: added,
-                    timestamp: Utc::now().timestamp_millis(),
+                    timestamp: now,
                 },
             )
             .await;
+
+        if let (Ok(Some(conv)), Ok(Some(msg))) = (
+            self.inner.storage.get_conversation(conversation_id),
+            self.inner.storage.get_message(message_id),
+        ) {
+            if conv.kind == ConversationKind::Group {
+                let count = reactions.iter().filter(|r| r.emoji == emoji).count();
+                self.broadcast_onebot_notice(json!({
+                    "time": now / 1000,
+                    "self_id": me.numeric_id,
+                    "post_type": "notice",
+                    "notice_type": "group_msg_emoji_like",
+                    "group_id": conv.numeric_id,
+                    "user_id": me.numeric_id,
+                    "message_id": msg.numeric_id,
+                    "is_add": added,
+                    "likes": [{
+                        "emoji_id": unicode_to_onebot_emoji_id(emoji),
+                        "count": count,
+                    }],
+                }))
+                .await;
+            }
+        }
         Ok(reactions)
     }
 
@@ -872,6 +899,16 @@ impl VelaCore {
                         group_id: group_id.to_string(),
                         members: updated,
                     });
+                    self.broadcast_onebot_notice(json!({
+                        "time": now / 1000,
+                        "self_id": self.profile().numeric_id,
+                        "post_type": "notice",
+                        "notice_type": "group_admin",
+                        "sub_type": if role == MemberRole::Admin { "set" } else { "unset" },
+                        "group_id": conv.numeric_id,
+                        "user_id": m.numeric_id,
+                    }))
+                    .await;
                 }
             }
             GovernanceAction::SetMemberCard {
@@ -879,13 +916,25 @@ impl VelaCore {
                 card,
             } => {
                 if let Some(mut m) = members.into_iter().find(|m| m.user_id == target_user_id) {
-                    m.card = card;
+                    let old_card = m.card.clone();
+                    m.card = card.clone();
                     self.inner.storage.upsert_group_member(&m)?;
                     let updated = self.inner.storage.list_group_members(group_id)?;
                     self.emit(UiEvent::GroupMembersUpdated {
                         group_id: group_id.to_string(),
                         members: updated,
                     });
+                    self.broadcast_onebot_notice(json!({
+                        "time": now / 1000,
+                        "self_id": self.profile().numeric_id,
+                        "post_type": "notice",
+                        "notice_type": "group_card",
+                        "group_id": conv.numeric_id,
+                        "user_id": m.numeric_id,
+                        "card_new": card,
+                        "card_old": old_card,
+                    }))
+                    .await;
                 }
             }
             GovernanceAction::BanMember {
@@ -1506,6 +1555,16 @@ impl VelaCore {
                     "message_id": msg.numeric_id,
                 }))
                 .await;
+            } else {
+                self.broadcast_onebot_notice(json!({
+                    "time": now / 1000,
+                    "self_id": me.numeric_id,
+                    "post_type": "notice",
+                    "notice_type": "friend_recall",
+                    "user_id": msg.sender_numeric_id,
+                    "message_id": msg.numeric_id,
+                }))
+                .await;
             }
         }
         Ok(())
@@ -1741,7 +1800,13 @@ impl VelaCore {
             None => return Err(anyhow!("unknown bot {bot_id}")),
         };
 
-        match action {
+        // Strip standard OneBot v11 `_async` / `_rate_limited` action suffixes automatically.
+        let normalized_action = action
+            .strip_suffix("_async")
+            .or_else(|| action.strip_suffix("_rate_limited"))
+            .unwrap_or(action);
+
+        match normalized_action {
             "get_login_info" => Ok(json!({
                 "user_id": bot.numeric_id,
                 "nickname": bot.name,
@@ -1755,6 +1820,16 @@ impl VelaCore {
                 "app_version": env!("CARGO_PKG_VERSION"),
                 "protocol_version": "v11",
             })),
+            "can_send_image" | "can_send_record" => Ok(json!({ "yes": true })),
+            "get_cookies" => Ok(json!({ "cookies": "" })),
+            "get_csrf_token" => Ok(json!({ "token": 0 })),
+            "get_credentials" => Ok(json!({ "cookies": "", "csrf_token": 0 })),
+            "clean_cache" => {
+                let settings = self.load_settings().unwrap_or_default();
+                let max_bytes = settings.max_blob_cache_mb.saturating_mul(1024 * 1024);
+                let _ = self.inner.storage.prune_blobs_lru(max_bytes);
+                Ok(Value::Null)
+            }
             "send_group_msg" => {
                 let group_num = params
                     .get("group_id")
@@ -1768,7 +1843,13 @@ impl VelaCore {
                 let msg_val = params
                     .get("message")
                     .ok_or_else(|| anyhow!("missing message"))?;
-                let msg = self.ingest_bot_outbound(&bot, &conv, msg_val).await?;
+                let auto_escape = params
+                    .get("auto_escape")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let msg = self
+                    .ingest_bot_outbound(&bot, &conv, msg_val, auto_escape)
+                    .await?;
                 Ok(json!({ "message_id": msg.numeric_id }))
             }
             "send_private_msg" => {
@@ -1776,7 +1857,13 @@ impl VelaCore {
                 let msg_val = params
                     .get("message")
                     .ok_or_else(|| anyhow!("missing message"))?;
-                let msg = self.ingest_bot_outbound(&bot, &conv, msg_val).await?;
+                let auto_escape = params
+                    .get("auto_escape")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let msg = self
+                    .ingest_bot_outbound(&bot, &conv, msg_val, auto_escape)
+                    .await?;
                 Ok(json!({ "message_id": msg.numeric_id }))
             }
             "send_msg" => {
@@ -1942,11 +2029,13 @@ impl VelaCore {
                     .storage
                     .get_message_by_numeric_id(msg_num)?
                     .ok_or_else(|| anyhow!("message {msg_num} not found"))?;
-                let segments = parse_onebot_message(
+                let segments = parse_onebot_message_async(
                     msg_val,
                     &self.inner.storage,
                     Some(&self.inner.media_base_url),
-                );
+                    false,
+                )
+                .await;
                 let status = if done {
                     MessageStatus::Sent
                 } else {
@@ -1989,29 +2078,308 @@ impl VelaCore {
                 let conv = self.inner.storage.get_conversation(&msg.conversation_id)?;
                 let (segs, raw) =
                     to_onebot_segments(&msg.segments, Some(&self.inner.media_base_url));
-                Ok(json!({
+                let mut obj = json!({
                     "time": msg.timestamp / 1000,
-                    "message_type": match conv.map(|c| c.kind) {
+                    "message_type": match conv.as_ref().map(|c| c.kind) {
                         Some(ConversationKind::Group) => "group",
                         _ => "private",
                     },
                     "message_id": msg.numeric_id,
+                    "message_seq": msg.numeric_id,
                     "real_id": msg.numeric_id,
+                    "user_id": msg.sender_numeric_id,
                     "sender": {
                         "user_id": msg.sender_numeric_id,
                         "nickname": msg.sender_name,
                     },
                     "message": segs,
                     "raw_message": raw,
+                });
+                if let Some(c) = conv.filter(|c| c.kind == ConversationKind::Group) {
+                    obj["group_id"] = json!(c.numeric_id);
+                }
+                Ok(obj)
+            }
+            "get_group_msg_history" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                let before_seq = params
+                    .get("message_seq")
+                    .and_then(value_as_i64)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as i32);
+                let count = params
+                    .get("count")
+                    .and_then(value_as_i64)
+                    .unwrap_or(20)
+                    .clamp(1, 200) as usize;
+                let reverse_order = params
+                    .get("reverseOrder")
+                    .or_else(|| params.get("reverse_order"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let members = self.inner.storage.list_group_members(&conv.id)?;
+                let mut msgs = self.inner.storage.list_messages_before_numeric_id(
+                    &conv.id,
+                    before_seq,
+                    count,
+                )?;
+                if reverse_order {
+                    msgs.reverse();
+                }
+                let formatted: Vec<Value> = msgs
+                    .iter()
+                    .map(|m| {
+                        let mem = members.iter().find(|gm| gm.user_id == m.sender_id);
+                        let card = mem.map(|gm| gm.card.as_str()).filter(|s| !s.is_empty());
+                        let role = mem.map(|gm| gm.role).unwrap_or(MemberRole::Member);
+                        format_onebot_message_event(
+                            bot.numeric_id,
+                            &conv,
+                            m,
+                            card,
+                            role,
+                            Some(&self.inner.media_base_url),
+                        )
+                    })
+                    .collect();
+                Ok(json!({ "messages": formatted }))
+            }
+            "get_friend_msg_history" => {
+                let conv = self.open_private_bot_chat(&bot.id).await?;
+                let before_seq = params
+                    .get("message_seq")
+                    .and_then(value_as_i64)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as i32);
+                let count = params
+                    .get("count")
+                    .and_then(value_as_i64)
+                    .unwrap_or(20)
+                    .clamp(1, 200) as usize;
+                let reverse_order = params
+                    .get("reverseOrder")
+                    .or_else(|| params.get("reverse_order"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut msgs = self.inner.storage.list_messages_before_numeric_id(
+                    &conv.id,
+                    before_seq,
+                    count,
+                )?;
+                if reverse_order {
+                    msgs.reverse();
+                }
+                let formatted: Vec<Value> = msgs
+                    .iter()
+                    .map(|m| {
+                        format_onebot_message_event(
+                            bot.numeric_id,
+                            &conv,
+                            m,
+                            None,
+                            MemberRole::Member,
+                            Some(&self.inner.media_base_url),
+                        )
+                    })
+                    .collect();
+                Ok(json!({ "messages": formatted }))
+            }
+            "mark_msg_as_read" | "mark_group_msg_as_read" | "mark_private_msg_as_read" => {
+                let target_conv_id = if let Some(group_num) = params.get("group_id").and_then(value_as_i64) {
+                    self.inner
+                        .storage
+                        .get_conversation_by_numeric_id(group_num)?
+                        .map(|c| c.id)
+                } else if let Some(msg_num) = params.get("message_id").and_then(value_as_i64) {
+                    self.inner
+                        .storage
+                        .get_message_by_numeric_id(msg_num as i32)?
+                        .map(|m| m.conversation_id)
+                } else {
+                    Some(self.open_private_bot_chat(&bot.id).await?.id)
+                };
+                if let Some(cid) = target_conv_id {
+                    if let Ok(Some(updated)) = self.inner.storage.mark_conversation_read(&cid) {
+                        self.emit(UiEvent::ConversationUpdated(updated));
+                    }
+                }
+                Ok(Value::Null)
+            }
+            "set_msg_emoji_like" => {
+                let msg_num = params
+                    .get("message_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing message_id"))? as i32;
+                let raw_emoji_id = params
+                    .get("emoji_id")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .ok_or_else(|| anyhow!("missing emoji_id"))?;
+                let is_set = params
+                    .get("set")
+                    .or_else(|| params.get("is_set"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let msg = self
+                    .inner
+                    .storage
+                    .get_message_by_numeric_id(msg_num)?
+                    .ok_or_else(|| anyhow!("message {msg_num} not found"))?;
+                let emoji = onebot_emoji_id_to_unicode(&raw_emoji_id);
+                let (added, reactions) =
+                    self.inner
+                        .storage
+                        .set_reaction(&msg.id, &bot.id, &emoji, Some(is_set))?;
+                self.emit(UiEvent::ReactionUpdated {
+                    conversation_id: msg.conversation_id.clone(),
+                    message_id: msg.id.clone(),
+                    reactions: reactions.clone(),
+                });
+                let _ = self
+                    .inner
+                    .transport
+                    .publish(
+                        &msg.conversation_id,
+                        WireEnvelope::Reaction {
+                            conversation_id: msg.conversation_id.clone(),
+                            message_id: msg.id.clone(),
+                            user_id: bot.id.clone(),
+                            emoji,
+                            add: added,
+                            timestamp: Utc::now().timestamp_millis(),
+                        },
+                    )
+                    .await;
+                Ok(Value::Null)
+            }
+            "fetch_emoji_like" => {
+                let msg_num = params
+                    .get("message_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing message_id"))? as i32;
+                let emoji_filter = params
+                    .get("emojiId")
+                    .or_else(|| params.get("emoji_id"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .map(|id| onebot_emoji_id_to_unicode(&id));
+                let msg = self
+                    .inner
+                    .storage
+                    .get_message_by_numeric_id(msg_num)?
+                    .ok_or_else(|| anyhow!("message {msg_num} not found"))?;
+                let rxns = self.inner.storage.list_reactions_for_message(&msg.id)?;
+                let mut list = Vec::new();
+                for r in rxns {
+                    if let Some(ref want) = emoji_filter {
+                        if &r.emoji != want {
+                            continue;
+                        }
+                    }
+                    let num_id = self
+                        .inner
+                        .storage
+                        .resolve_numeric_id("user", &r.user_id)
+                        .unwrap_or(0);
+                    let nick = self
+                        .inner
+                        .storage
+                        .find_actor_display_by_numeric_id(num_id)?
+                        .map(|(_, n)| n)
+                        .unwrap_or_else(|| r.user_id.clone());
+                    list.push(json!({
+                        "tinyId": num_id.to_string(),
+                        "nickName": nick,
+                        "emoji": r.emoji,
+                    }));
+                }
+                Ok(json!({
+                    "emojiLikesList": list,
+                    "cookie": "",
+                    "isLastPage": true,
+                    "isFirstPage": true,
                 }))
             }
+            "send_poke" | "group_poke" | "friend_poke" => {
+                let target_num = params
+                    .get("user_id")
+                    .or_else(|| params.get("target_id"))
+                    .and_then(value_as_i64)
+                    .unwrap_or_else(|| self.profile().numeric_id);
+                let target_name = self
+                    .inner
+                    .storage
+                    .find_actor_display_by_numeric_id(target_num)?
+                    .map(|(_, n)| n)
+                    .unwrap_or_else(|| format!("User-{target_num}"));
+                let conv = if let Some(group_num) = params.get("group_id").and_then(value_as_i64) {
+                    self.inner
+                        .storage
+                        .get_conversation_by_numeric_id(group_num)?
+                        .ok_or_else(|| anyhow!("group {group_num} not found"))?
+                } else {
+                    self.open_private_bot_chat(&bot.id).await?
+                };
+                let now = Utc::now().timestamp_millis();
+                self.emit(UiEvent::PokeReceived {
+                    conversation_id: conv.id.clone(),
+                    sender_name: bot.name.clone(),
+                    target_name,
+                });
+                let mut notice = json!({
+                    "time": now / 1000,
+                    "self_id": bot.numeric_id,
+                    "post_type": "notice",
+                    "notice_type": "notify",
+                    "sub_type": "poke",
+                    "user_id": bot.numeric_id,
+                    "target_id": target_num,
+                });
+                if conv.kind == ConversationKind::Group {
+                    notice["group_id"] = json!(conv.numeric_id);
+                }
+                self.broadcast_onebot_notice(notice).await;
+                Ok(Value::Null)
+            }
             "get_group_list" => {
+                let allowed_group_ids: Option<std::collections::HashSet<String>> =
+                    if bot.id == "__onebot_server__" {
+                        None
+                    } else {
+                        Some(
+                            self.inner
+                                .storage
+                                .list_group_ids_for_member(&bot.id)?
+                                .into_iter()
+                                .collect(),
+                        )
+                    };
                 let groups: Vec<Value> = self
                     .inner
                     .storage
                     .list_conversations()?
                     .into_iter()
                     .filter(|c| c.kind == ConversationKind::Group)
+                    .filter(|c| {
+                        allowed_group_ids
+                            .as_ref()
+                            .map(|set| set.contains(&c.id))
+                            .unwrap_or(true)
+                    })
                     .map(|c| {
                         let member_count = self
                             .inner
@@ -2043,6 +2411,7 @@ impl VelaCore {
                 Ok(json!({
                     "group_id": c.numeric_id,
                     "group_name": c.title,
+                    "group_memo": c.description,
                     "member_count": member_count,
                     "max_member_count": 500,
                 }))
@@ -2089,22 +2458,51 @@ impl VelaCore {
                     .ok_or_else(|| anyhow!("member {user_num} not found"))?;
                 Ok(group_member_json(c.numeric_id, &member))
             }
+            "get_group_honor_info" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                Ok(json!({
+                    "group_id": group_num,
+                    "current_talkative": Value::Null,
+                    "talkative_list": [],
+                    "performer_list": [],
+                    "legend_list": [],
+                    "strong_newbie_list": [],
+                    "emotion_list": [],
+                }))
+            }
             "get_friend_list" => {
                 let me = self.profile();
-                Ok(json!([{
+                let mut friends = vec![json!({
                     "user_id": me.numeric_id,
                     "nickname": me.nickname,
                     "remark": me.nickname,
-                }]))
+                })];
+                let mut seen = std::collections::HashSet::new();
+                seen.insert(me.numeric_id);
+                if let Ok(all_bots) = self.inner.storage.list_bots() {
+                    for b in all_bots {
+                        if b.id != bot.id && seen.insert(b.numeric_id) {
+                            friends.push(json!({
+                                "user_id": b.numeric_id,
+                                "nickname": b.name,
+                                "remark": b.name,
+                            }));
+                        }
+                    }
+                }
+                Ok(Value::Array(friends))
             }
             "get_stranger_info" => {
                 let user_num = params.get("user_id").and_then(value_as_i64).unwrap_or(0);
-                let me = self.profile();
-                let nickname = if user_num == me.numeric_id {
-                    me.nickname
-                } else {
-                    format!("User-{user_num}")
-                };
+                let nickname = self
+                    .inner
+                    .storage
+                    .find_actor_display_by_numeric_id(user_num)?
+                    .map(|(_, n)| n)
+                    .unwrap_or_else(|| format!("User-{user_num}"));
                 Ok(json!({
                     "user_id": user_num,
                     "nickname": nickname,
@@ -2112,20 +2510,196 @@ impl VelaCore {
                     "age": 0,
                 }))
             }
-            "get_image" => {
-                let file = params
-                    .get("file")
+            "get_image" | "get_record" | "get_file" => {
+                let file_ref = params
+                    .get("file_id")
+                    .or_else(|| params.get("file"))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                if let Ok(path) = self.blob_path(file) {
-                    if path.exists() {
-                        return Ok(json!({
-                            "file": path.to_string_lossy(),
-                            "url": format!("{}/media/{file}", self.inner.media_base_url),
-                        }));
+                let hash = extract_blob_hash_from_ref(file_ref, &self.inner.media_base_url);
+                if let Ok(Some(meta)) = self.inner.storage.get_blob_meta(hash) {
+                    if let Ok(path) = self.blob_path(&meta.hash) {
+                        if path.exists() {
+                            return Ok(json!({
+                                "file": path.to_string_lossy(),
+                                "url": format!("{}/media/{}", self.inner.media_base_url, meta.hash),
+                                "file_name": meta.filename.unwrap_or_else(|| meta.hash.clone()),
+                                "file_size": meta.size.to_string(),
+                                "size": meta.size,
+                            }));
+                        }
                     }
                 }
-                Ok(json!({ "file": file, "url": file }))
+                Ok(json!({
+                    "file": file_ref,
+                    "url": file_ref,
+                    "file_name": file_ref,
+                    "file_size": "0",
+                }))
+            }
+            "upload_group_file" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let file_ref = params
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing file"))?;
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("upload.bin")
+                    .to_string();
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                let ingested = ingest_media_source_async(
+                    file_ref,
+                    &name,
+                    None,
+                    &self.inner.storage,
+                    Some(&self.inner.media_base_url),
+                )
+                .await
+                .ok_or_else(|| anyhow!("failed to ingest file {file_ref}"))?;
+
+                let seg = MessageSegment::File {
+                    blob_hash: Some(ingested.hash.clone()),
+                    filename: name.clone(),
+                    size: ingested.size,
+                };
+                let msg = self.ingest_bot_segments(&bot, &conv, vec![seg]).await?;
+                self.broadcast_onebot_notice(json!({
+                    "time": Utc::now().timestamp(),
+                    "self_id": bot.numeric_id,
+                    "post_type": "notice",
+                    "notice_type": "group_upload",
+                    "group_id": conv.numeric_id,
+                    "user_id": bot.numeric_id,
+                    "file": {
+                        "id": ingested.hash,
+                        "name": name,
+                        "size": ingested.size,
+                        "busid": 102,
+                    },
+                }))
+                .await;
+                Ok(json!({
+                    "file_id": ingested.hash,
+                    "message_id": msg.numeric_id,
+                }))
+            }
+            "upload_private_file" => {
+                let file_ref = params
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing file"))?;
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("upload.bin")
+                    .to_string();
+                let conv = self.open_private_bot_chat(&bot.id).await?;
+                let ingested = ingest_media_source_async(
+                    file_ref,
+                    &name,
+                    None,
+                    &self.inner.storage,
+                    Some(&self.inner.media_base_url),
+                )
+                .await
+                .ok_or_else(|| anyhow!("failed to ingest file {file_ref}"))?;
+
+                let seg = MessageSegment::File {
+                    blob_hash: Some(ingested.hash.clone()),
+                    filename: name,
+                    size: ingested.size,
+                };
+                let msg = self.ingest_bot_segments(&bot, &conv, vec![seg]).await?;
+                Ok(json!({
+                    "file_id": ingested.hash,
+                    "message_id": msg.numeric_id,
+                }))
+            }
+            "get_group_file_system_info" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                let msgs = self.inner.storage.list_messages(&conv.id, 500)?;
+                let mut file_count = 0usize;
+                let mut used_space = 0u64;
+                for m in &msgs {
+                    for s in &m.segments {
+                        if let MessageSegment::File { size, .. } = s {
+                            file_count += 1;
+                            used_space = used_space.saturating_add(*size);
+                        }
+                    }
+                }
+                Ok(json!({
+                    "file_count": file_count,
+                    "limit_count": 10000,
+                    "used_space": used_space,
+                    "total_space": 10_737_418_240u64,
+                }))
+            }
+            "get_group_root_files" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                let msgs = self.inner.storage.list_messages(&conv.id, 500)?;
+                let mut files = Vec::new();
+                for m in msgs.into_iter().rev() {
+                    for s in m.segments {
+                        if let MessageSegment::File {
+                            blob_hash,
+                            filename,
+                            size,
+                        } = s
+                        {
+                            let fid = blob_hash.unwrap_or_else(|| m.id.clone());
+                            files.push(json!({
+                                "group_id": conv.numeric_id,
+                                "file_id": fid,
+                                "file_name": filename,
+                                "busid": 102,
+                                "file_size": size,
+                                "upload_time": m.timestamp / 1000,
+                                "dead_time": 0,
+                                "modify_time": m.timestamp / 1000,
+                                "download_times": 0,
+                                "uploader": m.sender_numeric_id,
+                                "uploader_name": m.sender_name,
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({ "files": files, "folders": [] }))
+            }
+            "get_group_file_url" => {
+                let file_id = params
+                    .get("file_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing file_id"))?;
+                let url = format!("{}/media/{file_id}", self.inner.media_base_url);
+                Ok(json!({ "url": url }))
             }
             "set_group_ban" => {
                 let group_num = params
@@ -2161,6 +2735,41 @@ impl VelaCore {
                     true,
                 )
                 .await?;
+                Ok(Value::Null)
+            }
+            "set_group_whole_ban" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let enable = params
+                    .get("enable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                let muted_until = if enable { i64::MAX / 2 } else { 0 };
+                self.inner.storage.upsert_moderation(&GroupModerationState {
+                    group_id: conv.id.clone(),
+                    user_id: "__all__".to_string(),
+                    muted_until,
+                    kicked: false,
+                })?;
+                self.broadcast_onebot_notice(json!({
+                    "time": Utc::now().timestamp(),
+                    "self_id": bot.numeric_id,
+                    "post_type": "notice",
+                    "notice_type": "group_ban",
+                    "sub_type": if enable { "ban" } else { "lift_ban" },
+                    "group_id": conv.numeric_id,
+                    "operator_id": bot.numeric_id,
+                    "user_id": 0,
+                    "duration": if enable { -1 } else { 0 },
+                }))
+                .await;
                 Ok(Value::Null)
             }
             "set_group_kick" => {
@@ -2230,7 +2839,7 @@ impl VelaCore {
                 .await?;
                 Ok(Value::Null)
             }
-            "set_group_card" => {
+            "set_group_card" | "set_group_special_title" => {
                 let group_num = params
                     .get("group_id")
                     .and_then(value_as_i64)
@@ -2241,6 +2850,7 @@ impl VelaCore {
                     .ok_or_else(|| anyhow!("missing user_id"))?;
                 let card = params
                     .get("card")
+                    .or_else(|| params.get("special_title"))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_string();
@@ -2295,6 +2905,150 @@ impl VelaCore {
                 .await?;
                 Ok(Value::Null)
             }
+            "set_group_leave" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                self.inner.storage.remove_group_member(&conv.id, &bot.id)?;
+                let updated = self.inner.storage.list_group_members(&conv.id)?;
+                self.emit(UiEvent::GroupMembersUpdated {
+                    group_id: conv.id.clone(),
+                    members: updated,
+                });
+                self.broadcast_onebot_notice(json!({
+                    "time": Utc::now().timestamp(),
+                    "self_id": bot.numeric_id,
+                    "post_type": "notice",
+                    "notice_type": "group_decrease",
+                    "sub_type": "leave",
+                    "group_id": conv.numeric_id,
+                    "operator_id": bot.numeric_id,
+                    "user_id": bot.numeric_id,
+                }))
+                .await;
+                Ok(Value::Null)
+            }
+            "_send_group_notice" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let content = params
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("missing content"))?
+                    .to_string();
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                self.apply_governance_inner(
+                    &conv.id,
+                    &bot.id,
+                    GovernanceAction::UpdateGroupInfo {
+                        title: None,
+                        description: None,
+                        announcement: Some(content),
+                        avatar_blob: None,
+                    },
+                    true,
+                )
+                .await?;
+                Ok(Value::Null)
+            }
+            "_get_group_notice" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                if conv.announcement.trim().is_empty() {
+                    Ok(json!([]))
+                } else {
+                    Ok(json!([{
+                        "notice_id": format!("notice-{}", conv.numeric_id),
+                        "sender_id": self.profile().numeric_id,
+                        "publish_time": conv.last_message_at / 1000,
+                        "message": {
+                            "text": conv.announcement,
+                            "images": [],
+                        },
+                    }]))
+                }
+            }
+            "set_essence_msg" => {
+                let msg_num = params
+                    .get("message_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing message_id"))? as i32;
+                let msg = self
+                    .inner
+                    .storage
+                    .get_message_by_numeric_id(msg_num)?
+                    .ok_or_else(|| anyhow!("message {msg_num} not found"))?;
+                self.inner
+                    .storage
+                    .set_essence_message(&msg.conversation_id, &msg.id, &bot.id, true)?;
+                Ok(Value::Null)
+            }
+            "delete_essence_msg" => {
+                let msg_num = params
+                    .get("message_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing message_id"))? as i32;
+                if let Some(msg) = self.inner.storage.get_message_by_numeric_id(msg_num)? {
+                    self.inner
+                        .storage
+                        .set_essence_message(&msg.conversation_id, &msg.id, &bot.id, false)?;
+                }
+                Ok(Value::Null)
+            }
+            "get_essence_msg_list" => {
+                let group_num = params
+                    .get("group_id")
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing group_id"))?;
+                let conv = self
+                    .inner
+                    .storage
+                    .get_conversation_by_numeric_id(group_num)?
+                    .ok_or_else(|| anyhow!("group {group_num} not found"))?;
+                let list = self.inner.storage.list_essence_messages(&conv.id)?;
+                let out: Vec<Value> = list
+                    .into_iter()
+                    .map(|(m, op_id, created_at)| {
+                        let (segs, _) =
+                            to_onebot_segments(&m.segments, Some(&self.inner.media_base_url));
+                        let op_num = self
+                            .inner
+                            .storage
+                            .resolve_numeric_id("user", &op_id)
+                            .unwrap_or(bot.numeric_id);
+                        json!({
+                            "sender_id": m.sender_numeric_id,
+                            "sender_nick": m.sender_name,
+                            "sender_time": m.timestamp / 1000,
+                            "operator_id": op_num,
+                            "operator_nick": bot.name,
+                            "operator_time": created_at / 1000,
+                            "message_id": m.numeric_id,
+                            "content": segs,
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(out))
+            }
             "send_group_forward_msg" => {
                 let group_num = params
                     .get("group_id")
@@ -2308,17 +3062,79 @@ impl VelaCore {
                 let nodes_val = params
                     .get("messages")
                     .ok_or_else(|| anyhow!("missing messages"))?;
-                let nodes = parse_forward_nodes(
+                let nodes = parse_forward_nodes_async(
                     nodes_val,
                     &self.inner.storage,
                     Some(&self.inner.media_base_url),
-                );
-                let seg_val = json!([{ "type": "raw" }]);
-                let _ = seg_val;
+                )
+                .await;
                 let msg = self
                     .ingest_bot_segments(&bot, &conv, vec![MessageSegment::Forward { nodes }])
                     .await?;
-                Ok(json!({ "message_id": msg.numeric_id }))
+                Ok(json!({ "message_id": msg.numeric_id, "res_id": msg.numeric_id.to_string() }))
+            }
+            "send_private_forward_msg" => {
+                let conv = self.open_private_bot_chat(&bot.id).await?;
+                let nodes_val = params
+                    .get("messages")
+                    .ok_or_else(|| anyhow!("missing messages"))?;
+                let nodes = parse_forward_nodes_async(
+                    nodes_val,
+                    &self.inner.storage,
+                    Some(&self.inner.media_base_url),
+                )
+                .await;
+                let msg = self
+                    .ingest_bot_segments(&bot, &conv, vec![MessageSegment::Forward { nodes }])
+                    .await?;
+                Ok(json!({ "message_id": msg.numeric_id, "res_id": msg.numeric_id.to_string() }))
+            }
+            "send_forward_msg" => {
+                if params.get("group_id").is_some() {
+                    Box::pin(self.dispatch_onebot_action(
+                        bot_id,
+                        "send_group_forward_msg",
+                        params,
+                    ))
+                    .await
+                } else {
+                    Box::pin(self.dispatch_onebot_action(
+                        bot_id,
+                        "send_private_forward_msg",
+                        params,
+                    ))
+                    .await
+                }
+            }
+            "get_forward_msg" => {
+                let id_num = params
+                    .get("id")
+                    .or_else(|| params.get("message_id"))
+                    .and_then(value_as_i64)
+                    .ok_or_else(|| anyhow!("missing id"))? as i32;
+                let msg = self
+                    .inner
+                    .storage
+                    .get_message_by_numeric_id(id_num)?
+                    .ok_or_else(|| anyhow!("forward message {id_num} not found"))?;
+                let mut nodes_json = Vec::new();
+                for seg in &msg.segments {
+                    if let MessageSegment::Forward { nodes } = seg {
+                        for n in nodes {
+                            let (segs, _) =
+                                to_onebot_segments(&n.content, Some(&self.inner.media_base_url));
+                            nodes_json.push(json!({
+                                "type": "node",
+                                "data": {
+                                    "name": n.sender_name,
+                                    "uin": n.sender_numeric_id.to_string(),
+                                    "content": segs,
+                                }
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({ "messages": nodes_json }))
             }
             unsupported => Err(anyhow!("unsupported OneBot action: {unsupported}")),
         }
@@ -2329,9 +3145,15 @@ impl VelaCore {
         bot: &BotConfig,
         conv: &Conversation,
         msg_val: &Value,
+        auto_escape: bool,
     ) -> Result<ChatMessage> {
-        let segments =
-            parse_onebot_message(msg_val, &self.inner.storage, Some(&self.inner.media_base_url));
+        let segments = parse_onebot_message_async(
+            msg_val,
+            &self.inner.storage,
+            Some(&self.inner.media_base_url),
+            auto_escape,
+        )
+        .await;
         self.ingest_bot_segments(bot, conv, segments).await
     }
 
@@ -2706,6 +3528,17 @@ impl OneBotCallbacks for CoreOneBotBridge {
 fn value_as_i64(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+fn extract_blob_hash_from_ref<'a>(file_ref: &'a str, media_base_url: &str) -> &'a str {
+    let trimmed = file_ref.trim();
+    if let Some(rest) = trimmed.strip_prefix(&format!("{media_base_url}/media/")) {
+        return rest.split(['?', '#']).next().unwrap_or(rest);
+    }
+    if let Some((_, tail)) = trimmed.rsplit_once("/media/") {
+        return tail.split(['?', '#']).next().unwrap_or(tail);
+    }
+    trimmed
 }
 
 fn group_member_json(group_numeric_id: i64, m: &GroupMember) -> Value {

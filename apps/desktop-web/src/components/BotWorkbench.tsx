@@ -43,6 +43,7 @@ const EMPTY_DRAFT: BotEditorDraft = {
   bio: '',
   protocolMode: 'reverse_ws',
   wsUrl: '',
+  httpPostUrl: '',
   accessToken: '',
   heartbeatMs: '15000',
   streamEnabled: true,
@@ -627,6 +628,22 @@ export function BotWorkbench({
                     />
                   </div>
                 </div>
+
+                {draft.protocolMode === 'http_api' && (
+                  <div>
+                    <label className="block mb-1" style={{ color: 'var(--v-text-muted)' }}>
+                      HTTP Post 上报地址（可选 Webhook）
+                    </label>
+                    <input
+                      value={draft.httpPostUrl}
+                      onChange={(e) => updateDraft('httpPostUrl', e.target.value)}
+                      onKeyDown={handleProfileEnterKey}
+                      placeholder="例如 http://127.0.0.1:8080/onebot/v11/http"
+                      className="w-full h-8 px-2.5 rounded-lg outline-none font-mono select-text"
+                      style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
+                    />
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between gap-2 pt-0.5">
                   <label className="flex items-center gap-1.5 cursor-pointer shrink-0" style={{ color: 'var(--v-text-sec)' }}>

@@ -62,6 +62,7 @@ export interface BotConfig {
   avatar_blob: string | null;
   protocol_mode: BotProtocolMode;
   ws_url: string;
+  http_post_url?: string | null;
   access_token: string | null;
   enabled: boolean;
   stream_enabled: boolean;
@@ -80,6 +81,9 @@ export type MessageSegment =
   | { type: 'reply'; message_id: string; numeric_id: number | null }
   | { type: 'image'; blob_hash: string | null; url: string | null; filename: string | null; mime: string | null }
   | { type: 'file'; blob_hash: string | null; filename: string; size: number }
+  | { type: 'record'; blob_hash: string | null; url: string | null; filename: string | null; mime: string | null; duration_secs?: number | null }
+  | { type: 'video'; blob_hash: string | null; url: string | null; filename: string | null; mime: string | null }
+  | { type: 'card'; card_type: string; title: string; content?: string | null; url?: string | null; image_url?: string | null; raw?: unknown }
   | { type: 'face'; id: string }
   | { type: 'poke'; target_id: string | null }
   | { type: 'forward'; nodes: ForwardNode[] }
@@ -164,6 +168,15 @@ export function plainPreview(segments: MessageSegment[]): string {
         break;
       case 'file':
         out += `[文件:${seg.filename}]`;
+        break;
+      case 'record':
+        out += '[语音]';
+        break;
+      case 'video':
+        out += '[视频]';
+        break;
+      case 'card':
+        out += `[${seg.title || seg.card_type}]`;
         break;
       case 'face':
         out += `[表情:${seg.id}]`;

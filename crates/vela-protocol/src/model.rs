@@ -260,6 +260,32 @@ pub enum MessageSegment {
         filename: String,
         size: u64,
     },
+    Record {
+        blob_hash: Option<String>,
+        url: Option<String>,
+        filename: Option<String>,
+        mime: Option<String>,
+        #[serde(default)]
+        duration_secs: Option<u32>,
+    },
+    Video {
+        blob_hash: Option<String>,
+        url: Option<String>,
+        filename: Option<String>,
+        mime: Option<String>,
+    },
+    Card {
+        card_type: String,
+        title: String,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        image_url: Option<String>,
+        #[serde(default)]
+        raw: Value,
+    },
     Face {
         id: String,
     },
@@ -304,6 +330,13 @@ impl MessageSegment {
                 Self::File { filename, .. } => {
                     out.push_str("[文件:");
                     out.push_str(filename);
+                    out.push(']');
+                }
+                Self::Record { .. } => out.push_str("[语音]"),
+                Self::Video { .. } => out.push_str("[视频]"),
+                Self::Card { title, card_type, .. } => {
+                    out.push('[');
+                    out.push_str(if title.trim().is_empty() { card_type } else { title });
                     out.push(']');
                 }
                 Self::Face { id } => {
