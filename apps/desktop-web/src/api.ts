@@ -100,6 +100,14 @@ export async function subscribeCoreEvents(handler: (ev: Record<string, unknown>)
   });
 }
 
+export type TrayNavAction = 'chat' | 'bots' | 'settings';
+
+export async function subscribeTrayActions(handler: (action: TrayNavAction) => void): Promise<UnlistenFn> {
+  return listen<TrayNavAction>('vela://tray-action', (event) => {
+    handler(event.payload);
+  });
+}
+
 export async function pickMediaFiles(imagesOnly: boolean): Promise<string[]> {
   const selected = await openDialog({
     multiple: true,

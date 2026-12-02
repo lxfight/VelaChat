@@ -20,6 +20,7 @@ import {
   listMessages,
   listMessagesBefore,
   subscribeCoreEvents,
+  subscribeTrayActions,
   syncWindowTheme,
   totalBlobBytes,
 } from './api';
@@ -124,6 +125,35 @@ export default function App() {
   useEffect(() => {
     void syncWindowTheme(effectiveTheme === 'dark');
   }, [effectiveTheme]);
+
+  // Listen to native system tray quick navigation actions (消息 / Bot 工作台 / 系统设置)
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeTrayActions((action) => {
+      if (cancelled) return;
+      if (action === 'chat') {
+        setActiveNav('chat');
+        setActiveModal(null);
+      } else if (action === 'bots') {
+        setActiveNav('bots');
+        setActiveModal(null);
+      } else if (action === 'settings') {
+        void refreshBlobBytes();
+        setActiveModal({ kind: 'settings', tab: 'appearance' });
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [refreshBlobBytes]);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+,, Ctrl+1, Ctrl+2, Esc)
   useEffect(() => {

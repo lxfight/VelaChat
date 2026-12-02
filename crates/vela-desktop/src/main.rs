@@ -1,17 +1,18 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+mod tray;
+
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use base64::Engine;
 use image::imageops::FilterType;
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tracing_subscriber::EnvFilter;
+use tray::TrayController;
 use vela_core::{CoreConfig, VelaCore};
 use vela_protocol::{
     AppCommand, AppSettings, BotConfig, BotConnectionState, ChatMessage, Conversation,
@@ -349,7 +350,75 @@ async fn test_notification() -> Result<(), String> {
 #[tauri::command]
 fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) {
     apply_windows_chrome_colors(&window, dark);
+    apply_windows_menu_theme(if dark {
+        WinMenuThemeMode::ForceDark
+    } else {
+        WinMenuThemeMode::ForceLight
+    });
 }
+
+#[derive(Clone, Copy)]
+enum WinMenuThemeMode {
+    AllowDark = 1,
+    ForceDark = 2,
+    ForceLight = 3,
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_menu_theme(mode: WinMenuThemeMode) {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    let dll_name: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+
+    unsafe {
+        let h_mod = LoadLibraryExW(
+            dll_name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if h_mod.is_null() {
+            return;
+        }
+
+        // Undocumented uxtheme.dll ordinals used by Win10/11 apps to enable dark Win32 popup menus:
+        // 135 = SetPreferredAppMode, 104 = RefreshImmersiveColorPolicyState, 136 = FlushMenuThemes
+        let set_mode_ptr = GetProcAddress(h_mod, 135usize as *const u8);
+        if !set_mode_ptr.is_null() {
+            let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+                std::mem::transmute(set_mode_ptr);
+            let _ = set_preferred_app_mode(mode as i32);
+        }
+
+        let refresh_ptr = GetProcAddress(h_mod, 104usize as *const u8);
+        if !refresh_ptr.is_null() {
+            let refresh_policy: unsafe extern "system" fn() = std::mem::transmute(refresh_ptr);
+            refresh_policy();
+        }
+
+        let flush_ptr = GetProcAddress(h_mod, 136usize as *const u8);
+        if !flush_ptr.is_null() {
+            let flush_menus: unsafe extern "system" fn() = std::mem::transmute(flush_ptr);
+            flush_menus();
+        }
+
+        let _ = FreeLibrary(h_mod);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_windows_menu_theme(_mode: WinMenuThemeMode) {}
 
 #[cfg(target_os = "windows")]
 fn apply_windows_chrome_colors(window: &tauri::WebviewWindow, dark: bool) {
@@ -415,56 +484,6 @@ fn send_native_notification(title: &str, body: &str) {
     });
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_i = MenuItem::with_id(app, "show", "打开 VelaChat", true, None::<&str>)?;
-    let notify_i = MenuItem::with_id(app, "notify", "测试桌面通知", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "彻底退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_i, &notify_i, &quit_i])?;
-
-    let icon = app.default_window_icon().cloned();
-    let mut builder = TrayIconBuilder::with_id("vela-tray")
-        .menu(&menu)
-        .tooltip("VelaChat")
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
-            }
-            "notify" => {
-                send_native_notification("VelaChat 桌面通知", "系统托盘与原生通知工作正常！");
-            }
-            "quit" => {
-                app.exit(0);
-            }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
-            }
-        });
-
-    if let Some(ic) = icon {
-        builder = builder.icon(ic);
-    }
-    let _ = builder.build(app)?;
-    Ok(())
-}
-
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
@@ -478,6 +497,9 @@ fn main() {
 
     let state = Arc::new(AppState { core: core.clone() });
     let state_for_close = Arc::clone(&state);
+    let tray_slot: Arc<RwLock<Option<Arc<TrayController>>>> = Arc::new(RwLock::new(None));
+    let tray_slot_setup = Arc::clone(&tray_slot);
+    let tray_slot_win = Arc::clone(&tray_slot);
     let core_for_exit = core.clone();
 
     tauri::Builder::default()
@@ -506,24 +528,54 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            let saved_theme = core
+                .load_settings()
+                .map(|s| s.theme_mode)
+                .unwrap_or_else(|_| "system".to_string());
+            let initial_menu_mode = match saved_theme.as_str() {
+                "dark" => WinMenuThemeMode::ForceDark,
+                "light" => WinMenuThemeMode::ForceLight,
+                _ => WinMenuThemeMode::AllowDark,
+            };
+            apply_windows_menu_theme(initial_menu_mode);
+
             if let Some(win) = app.get_webview_window("main") {
-                let is_dark = core
-                    .load_settings()
-                    .map(|s| s.theme_mode == "dark")
-                    .unwrap_or(false);
-                apply_windows_chrome_colors(&win, is_dark);
-            }
-            if let Err(err) = setup_tray(&handle) {
-                tracing::warn!("system tray init failed: {err}");
+                apply_windows_chrome_colors(&win, saved_theme == "dark");
             }
 
-            // Stream VelaCore UiEvents directly to the Tauri webview + fire native notifications.
+            let tray_ctrl = match TrayController::setup(&handle, core.clone()) {
+                Ok(ctrl) => {
+                    if let Ok(mut guard) = tray_slot_setup.write() {
+                        *guard = Some(Arc::clone(&ctrl));
+                    }
+                    Some(ctrl)
+                }
+                Err(err) => {
+                    tracing::warn!("system tray init failed: {err}");
+                    None
+                }
+            };
+
+            // Stream VelaCore UiEvents directly to the Tauri webview + fire native notifications
+            // + keep the native system tray menu/tooltip/unread badge icon synced in real time.
             let mut rx = core.subscribe_events();
             let core_ev = core.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
+                            let should_refresh_tray = matches!(
+                                ev,
+                                UiEvent::ProfileUpdated(_)
+                                    | UiEvent::SettingsUpdated(_)
+                                    | UiEvent::ConversationUpdated(_)
+                                    | UiEvent::ConversationDeleted { .. }
+                                    | UiEvent::ConversationCleared { .. }
+                                    | UiEvent::BotStatusChanged { .. }
+                                    | UiEvent::BotConfigUpdated(_)
+                                    | UiEvent::BotDeleted { .. }
+                                    | UiEvent::MessageAppended(_)
+                            );
                             if let UiEvent::MessageAppended(ref msg) = ev {
                                 let me = core_ev.profile();
                                 let settings = core_ev.load_settings().unwrap_or_default();
@@ -548,6 +600,11 @@ fn main() {
                                     );
                                 }
                             }
+                            if should_refresh_tray {
+                                if let Some(ref ctrl) = tray_ctrl {
+                                    ctrl.refresh(&handle, &core_ev);
+                                }
+                            }
                             let _ = handle.emit("vela://event", &ev);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -557,8 +614,8 @@ fn main() {
             });
             Ok(())
         })
-        .on_window_event(move |window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(move |window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 let close_to_tray = state_for_close
                     .core
                     .load_settings()
@@ -567,8 +624,21 @@ fn main() {
                 if close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    if let Ok(guard) = tray_slot_win.read() {
+                        if let Some(ref ctrl) = *guard {
+                            ctrl.refresh_window_label(window.app_handle());
+                        }
+                    }
                 }
             }
+            WindowEvent::Focused(_) | WindowEvent::Resized(_) => {
+                if let Ok(guard) = tray_slot_win.read() {
+                    if let Some(ref ctrl) = *guard {
+                        ctrl.refresh_window_label(window.app_handle());
+                    }
+                }
+            }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building VelaChat Tauri application")
