@@ -54,6 +54,17 @@ export interface GroupMember {
   online: boolean;
 }
 
+export interface GroupAnnouncement {
+  id: string;
+  group_id: string;
+  content: string;
+  author_id: string;
+  author_name: string;
+  pinned: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface BotConfig {
   id: string;
   numeric_id: number;
@@ -134,6 +145,9 @@ export interface InitialSnapshotDto {
   bots: [BotConfig, BotConnectionState][];
   messages_by_conv: Record<string, ChatMessage[]>;
   members_by_group: Record<string, GroupMember[]>;
+  announcements_by_group: Record<string, GroupAnnouncement[]>;
+  essences_by_group: Record<string, string[]>;
+  whole_ban_by_group: Record<string, boolean>;
   reactions_by_msg: Record<string, MessageReaction[]>;
   group_tickets: Record<string, string>;
   media_base_url: string;

@@ -15,10 +15,10 @@ use vela_onebot::{
 };
 use vela_protocol::{
     ActorProfileSync, AppCommand, AppSettings, AvatarPatch, BotConfig, BotConnectionState,
-    ChatMessage, Conversation, ConversationKind, GovernanceAction, GroupInviteTicket, GroupMember,
-    GroupMode, GroupModerationState, IdentityBackup, LocalKeypair, MemberRole, MessageReaction,
-    MessageSegment, MessageStatus, OneBotServerConfig, ProtocolLogEntry, SenderKind, UiEvent,
-    UserPresence, UserProfile, WireEnvelope,
+    ChatMessage, Conversation, ConversationKind, GovernanceAction, GroupAnnouncement,
+    GroupInviteTicket, GroupMember, GroupMode, GroupModerationState, IdentityBackup, LocalKeypair,
+    MemberRole, MessageReaction, MessageSegment, MessageStatus, OneBotServerConfig,
+    ProtocolLogEntry, SenderKind, UiEvent, UserPresence, UserProfile, WireEnvelope,
 };
 use vela_storage::{BlobMeta, GroupP2pMeta, Storage};
 use vela_transport::{ImTransport, IrohTransport, LocalTransport};
@@ -260,6 +260,18 @@ impl VelaCore {
 
     pub fn list_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>> {
         Ok(self.inner.storage.list_group_members(group_id)?)
+    }
+
+    pub fn list_group_announcements(&self, group_id: &str) -> Result<Vec<GroupAnnouncement>> {
+        Ok(self.inner.storage.list_group_announcements(group_id)?)
+    }
+
+    pub fn list_essence_message_ids(&self, group_id: &str) -> Result<Vec<String>> {
+        Ok(self.inner.storage.list_essence_message_ids(group_id)?)
+    }
+
+    pub fn is_group_whole_banned(&self, group_id: &str) -> Result<bool> {
+        Ok(self.inner.storage.is_group_whole_banned(group_id)?)
     }
 
     pub fn list_bots(&self) -> Result<Vec<(BotConfig, BotConnectionState)>> {
@@ -821,6 +833,18 @@ impl VelaCore {
         action: GovernanceAction,
     ) -> Result<()> {
         let me = self.profile();
+        let action = match action {
+            GovernanceAction::CreateAnnouncement {
+                id,
+                content,
+                pinned,
+            } => GovernanceAction::CreateAnnouncement {
+                id: Some(id.unwrap_or_else(|| Uuid::now_v7().to_string())),
+                content,
+                pinned,
+            },
+            other => other,
+        };
         self.apply_governance_inner(group_id, &me.id, action.clone(), true)
             .await?;
         let _ = self
@@ -852,9 +876,13 @@ impl VelaCore {
             .find(|m| m.user_id == operator_id)
             .map(|m| m.role);
 
+        let is_self_card_edit = matches!(
+            &action,
+            GovernanceAction::SetMemberCard { target_user_id, .. } if target_user_id == operator_id
+        );
         let authorized = match op_role {
             Some(MemberRole::Owner) | Some(MemberRole::Admin) => true,
-            _ => allow_bot_operator && operator_id == "__onebot_server__",
+            _ => is_self_card_edit || (allow_bot_operator && operator_id == "__onebot_server__"),
         };
         if !authorized {
             return Err(anyhow!("operator {operator_id} lacks governance permissions"));
@@ -1009,6 +1037,144 @@ impl VelaCore {
                     "user_id": target_num,
                 }))
                 .await;
+            }
+            GovernanceAction::CreateAnnouncement {
+                id,
+                content,
+                pinned,
+            } => {
+                let trimmed = content.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(anyhow!("群公告内容不能为空"));
+                }
+                let author_name = members
+                    .iter()
+                    .find(|m| m.user_id == operator_id)
+                    .map(|m| {
+                        if !m.card.trim().is_empty() {
+                            m.card.clone()
+                        } else {
+                            m.nickname.clone()
+                        }
+                    })
+                    .or_else(|| {
+                        self.inner
+                            .storage
+                            .get_bot(operator_id)
+                            .ok()
+                            .flatten()
+                            .map(|b| b.name)
+                    })
+                    .unwrap_or_else(|| {
+                        let me = self.profile();
+                        if me.id == operator_id {
+                            me.nickname
+                        } else {
+                            "管理员".to_string()
+                        }
+                    });
+                let ann = GroupAnnouncement {
+                    id: id.unwrap_or_else(|| Uuid::now_v7().to_string()),
+                    group_id: group_id.to_string(),
+                    content: trimmed,
+                    author_id: operator_id.to_string(),
+                    author_name,
+                    pinned,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let (announcements, updated_conv) =
+                    self.inner.storage.create_group_announcement(&ann)?;
+                self.emit(UiEvent::GroupAnnouncementsUpdated {
+                    group_id: group_id.to_string(),
+                    announcements,
+                });
+                if let Some(updated_conv) = updated_conv {
+                    self.emit(UiEvent::ConversationUpdated(updated_conv));
+                }
+            }
+            GovernanceAction::UpdateAnnouncement { id, content } => {
+                let trimmed = content.trim();
+                if trimmed.is_empty() {
+                    return Err(anyhow!("群公告内容不能为空"));
+                }
+                let (announcements, updated_conv) = self
+                    .inner
+                    .storage
+                    .update_group_announcement(group_id, &id, trimmed)?;
+                self.emit(UiEvent::GroupAnnouncementsUpdated {
+                    group_id: group_id.to_string(),
+                    announcements,
+                });
+                if let Some(updated_conv) = updated_conv {
+                    self.emit(UiEvent::ConversationUpdated(updated_conv));
+                }
+            }
+            GovernanceAction::PinAnnouncement { id, pinned } => {
+                let (announcements, updated_conv) = self
+                    .inner
+                    .storage
+                    .pin_group_announcement(group_id, &id, pinned)?;
+                self.emit(UiEvent::GroupAnnouncementsUpdated {
+                    group_id: group_id.to_string(),
+                    announcements,
+                });
+                if let Some(updated_conv) = updated_conv {
+                    self.emit(UiEvent::ConversationUpdated(updated_conv));
+                }
+            }
+            GovernanceAction::DeleteAnnouncement { id } => {
+                let (announcements, updated_conv) = self
+                    .inner
+                    .storage
+                    .delete_group_announcement(group_id, &id)?;
+                self.emit(UiEvent::GroupAnnouncementsUpdated {
+                    group_id: group_id.to_string(),
+                    announcements,
+                });
+                if let Some(updated_conv) = updated_conv {
+                    self.emit(UiEvent::ConversationUpdated(updated_conv));
+                }
+            }
+            GovernanceAction::SetWholeBan { enabled } => {
+                let muted_until = if enabled { i64::MAX / 2 } else { 0 };
+                self.inner.storage.upsert_moderation(&GroupModerationState {
+                    group_id: group_id.to_string(),
+                    user_id: "__all__".to_string(),
+                    muted_until,
+                    kicked: false,
+                })?;
+                self.emit(UiEvent::GroupWholeBanUpdated {
+                    group_id: group_id.to_string(),
+                    enabled,
+                });
+                let op_num = self
+                    .inner
+                    .storage
+                    .resolve_numeric_id("user", operator_id)
+                    .unwrap_or_else(|_| self.profile().numeric_id);
+                self.broadcast_onebot_notice(json!({
+                    "time": now / 1000,
+                    "self_id": self.profile().numeric_id,
+                    "post_type": "notice",
+                    "notice_type": "group_ban",
+                    "sub_type": if enabled { "ban" } else { "lift_ban" },
+                    "group_id": conv.numeric_id,
+                    "operator_id": op_num,
+                    "user_id": 0,
+                    "duration": if enabled { -1 } else { 0 },
+                }))
+                .await;
+            }
+            GovernanceAction::SetEssenceMessage { message_id, add } => {
+                self.inner
+                    .storage
+                    .set_essence_message(group_id, &message_id, operator_id, add)?;
+                let message_ids = self.inner.storage.list_essence_message_ids(group_id)?;
+                self.emit(UiEvent::GroupEssencesUpdated {
+                    group_id: group_id.to_string(),
+                    message_ids,
+                });
             }
         }
         Ok(())
@@ -1461,6 +1627,32 @@ impl VelaCore {
             .ok_or_else(|| anyhow!("conversation {conversation_id} not found"))?;
         let me = self.profile();
         let now = Utc::now().timestamp_millis();
+
+        if conv.kind == ConversationKind::Group {
+            let my_role = self
+                .inner
+                .storage
+                .list_group_members(conversation_id)?
+                .into_iter()
+                .find(|m| m.user_id == me.id)
+                .map(|m| m.role)
+                .unwrap_or(MemberRole::Member);
+            if !matches!(my_role, MemberRole::Owner | MemberRole::Admin) {
+                if self.inner.storage.is_group_whole_banned(conversation_id)? {
+                    return Err(anyhow!("本群已开启全员禁言，仅群主与管理员可发言"));
+                }
+                if let Some(mod_state) = self
+                    .inner
+                    .storage
+                    .get_moderation(conversation_id, &me.id)?
+                {
+                    if mod_state.muted_until > now {
+                        return Err(anyhow!("您正在被禁言中，暂无法发言"));
+                    }
+                }
+            }
+        }
+
         let msg_id = Uuid::now_v7().to_string();
 
         let sign_payload = format!("{msg_id}:{conversation_id}:{}:{now}", me.id);
@@ -2758,6 +2950,10 @@ impl VelaCore {
                     muted_until,
                     kicked: false,
                 })?;
+                self.emit(UiEvent::GroupWholeBanUpdated {
+                    group_id: conv.id.clone(),
+                    enabled: enable,
+                });
                 self.broadcast_onebot_notice(json!({
                     "time": Utc::now().timestamp(),
                     "self_id": bot.numeric_id,
@@ -2944,6 +3140,10 @@ impl VelaCore {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("missing content"))?
                     .to_string();
+                let pinned = params
+                    .get("pinned")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let conv = self
                     .inner
                     .storage
@@ -2952,11 +3152,10 @@ impl VelaCore {
                 self.apply_governance_inner(
                     &conv.id,
                     &bot.id,
-                    GovernanceAction::UpdateGroupInfo {
-                        title: None,
-                        description: None,
-                        announcement: Some(content),
-                        avatar_blob: None,
+                    GovernanceAction::CreateAnnouncement {
+                        id: None,
+                        content,
+                        pinned,
                     },
                     true,
                 )
@@ -2973,13 +3172,37 @@ impl VelaCore {
                     .storage
                     .get_conversation_by_numeric_id(group_num)?
                     .ok_or_else(|| anyhow!("group {group_num} not found"))?;
-                if conv.announcement.trim().is_empty() {
+                let list = self.inner.storage.list_group_announcements(&conv.id)?;
+                if !list.is_empty() {
+                    let out: Vec<Value> = list
+                        .into_iter()
+                        .map(|ann| {
+                            let sender_num = self
+                                .inner
+                                .storage
+                                .resolve_numeric_id("user", &ann.author_id)
+                                .unwrap_or_else(|_| self.profile().numeric_id);
+                            json!({
+                                "notice_id": ann.id,
+                                "sender_id": sender_num,
+                                "publish_time": ann.created_at / 1000,
+                                "pinned": ann.pinned,
+                                "message": {
+                                    "text": ann.content,
+                                    "images": [],
+                                },
+                            })
+                        })
+                        .collect();
+                    Ok(Value::Array(out))
+                } else if conv.announcement.trim().is_empty() {
                     Ok(json!([]))
                 } else {
                     Ok(json!([{
                         "notice_id": format!("notice-{}", conv.numeric_id),
                         "sender_id": self.profile().numeric_id,
                         "publish_time": conv.last_message_at / 1000,
+                        "pinned": true,
                         "message": {
                             "text": conv.announcement,
                             "images": [],
@@ -3000,6 +3223,14 @@ impl VelaCore {
                 self.inner
                     .storage
                     .set_essence_message(&msg.conversation_id, &msg.id, &bot.id, true)?;
+                let message_ids = self
+                    .inner
+                    .storage
+                    .list_essence_message_ids(&msg.conversation_id)?;
+                self.emit(UiEvent::GroupEssencesUpdated {
+                    group_id: msg.conversation_id.clone(),
+                    message_ids,
+                });
                 Ok(Value::Null)
             }
             "delete_essence_msg" => {
@@ -3011,6 +3242,14 @@ impl VelaCore {
                     self.inner
                         .storage
                         .set_essence_message(&msg.conversation_id, &msg.id, &bot.id, false)?;
+                    let message_ids = self
+                        .inner
+                        .storage
+                        .list_essence_message_ids(&msg.conversation_id)?;
+                    self.emit(UiEvent::GroupEssencesUpdated {
+                        group_id: msg.conversation_id.clone(),
+                        message_ids,
+                    });
                 }
                 Ok(Value::Null)
             }

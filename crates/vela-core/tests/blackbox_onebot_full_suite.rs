@@ -1119,3 +1119,308 @@ async fn bb_onebot_08_group_governance_notices_and_essence() {
 
     h.teardown().await;
 }
+
+/// BB-05.9: Multi-announcement with transactional single-pin invariant, OneBot notice sync,
+/// whole-group ban & personal mute send-enforcement, and essence message UI event closure.
+#[tokio::test]
+async fn bb_onebot_09_multi_announcements_whole_ban_and_essence() {
+    let h = TestHarness::start("bb05-09").await;
+    let grp = h
+        .core
+        .create_group("多公告与禁言验证群".into(), vec![h.bot.id.clone()])
+        .await
+        .unwrap();
+
+    // Promote bot to Admin so it can also interact with group notices & essences via OneBot
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::SetMemberRole {
+                target_user_id: h.bot.id.clone(),
+                role: MemberRole::Admin,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut ui_rx = h.core.subscribe_events();
+
+    // 1. Multi-announcement creation & transactional single-pin invariant
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::CreateAnnouncement {
+                id: Some("ann-1".into()),
+                content: "第一条置顶公告".into(),
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap();
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::CreateAnnouncement {
+                id: Some("ann-2".into()),
+                content: "第二条普通公告".into(),
+                pinned: false,
+            },
+        )
+        .await
+        .unwrap();
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::CreateAnnouncement {
+                id: Some("ann-3".into()),
+                content: "第三条新置顶公告".into(),
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let list = h.core.list_group_announcements(&grp.id).unwrap();
+    assert_eq!(list.len(), 3, "group must store multiple announcements");
+    assert_eq!(
+        list.iter().filter(|a| a.pinned).count(),
+        1,
+        "at most ONE announcement may be pinned per group"
+    );
+    assert_eq!(list[0].id, "ann-3", "pinned announcement must be ordered first");
+    assert!(list[0].pinned);
+
+    // Pin ann-2 -> atomically unpins ann-3
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::PinAnnouncement {
+                id: "ann-2".into(),
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap();
+    let list = h.core.list_group_announcements(&grp.id).unwrap();
+    assert_eq!(list.iter().filter(|a| a.pinned).count(), 1);
+    assert_eq!(list[0].id, "ann-2");
+
+    // Edit ann-2 & verify content updated
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::UpdateAnnouncement {
+                id: "ann-2".into(),
+                content: "第二条公告（已修订）".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.core.list_group_announcements(&grp.id).unwrap()[0].content,
+        "第二条公告（已修订）"
+    );
+
+    // Delete ann-1 -> 2 announcements remain
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::DeleteAnnouncement {
+                id: "ann-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.core.list_group_announcements(&grp.id).unwrap().len(), 2);
+
+    // OneBot `_send_group_notice` appends a 3rd announcement (does not wipe older ones)
+    assert_eq!(
+        h.call(
+            "_send_group_notice",
+            json!({ "group_id": grp.numeric_id, "content": "来自Bot的新公告", "pinned": false })
+        )
+        .await["retcode"],
+        0
+    );
+    let notices = h
+        .call("_get_group_notice", json!({ "group_id": grp.numeric_id }))
+        .await;
+    let notice_arr = notices["data"].as_array().unwrap();
+    assert_eq!(notice_arr.len(), 3);
+    assert_eq!(notice_arr[0]["pinned"], true);
+    assert_eq!(notice_arr[0]["message"]["text"], "第二条公告（已修订）");
+    assert!(notice_arr
+        .iter()
+        .any(|n| n["message"]["text"] == "来自Bot的新公告" && n["pinned"] == false));
+
+    // Unpin ann-2 -> 0 pinned announcements remain
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::PinAnnouncement {
+                id: "ann-2".into(),
+                pinned: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.core
+            .list_group_announcements(&grp.id)
+            .unwrap()
+            .iter()
+            .filter(|a| a.pinned)
+            .count(),
+        0
+    );
+
+    // 2. Essence message UI governance + OneBot sync
+    let msg = h
+        .core
+        .send_user_message(&grp.id, vec![MessageSegment::text("全群置顶干货总结")])
+        .await
+        .unwrap();
+    h.core
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::SetEssenceMessage {
+                message_id: msg.id.clone(),
+                add: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.core.list_essence_message_ids(&grp.id).unwrap(), vec![msg.id.clone()]);
+    assert_eq!(
+        h.call("get_essence_msg_list", json!({ "group_id": grp.numeric_id })).await["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Remove essence via OneBot -> UI event + storage both cleared
+    assert_eq!(
+        h.call("delete_essence_msg", json!({ "message_id": msg.numeric_id })).await["retcode"],
+        0
+    );
+    assert!(h.core.list_essence_message_ids(&grp.id).unwrap().is_empty());
+
+    // 3. Whole-group ban & personal mute send-enforcement
+    h.core
+        .apply_governance(&grp.id, GovernanceAction::SetWholeBan { enabled: true })
+        .await
+        .unwrap();
+    assert!(h.core.is_group_whole_banned(&grp.id).unwrap());
+
+    // Owner is exempt from whole-group ban
+    h.core
+        .send_user_message(&grp.id, vec![MessageSegment::text("群主在全员禁言下仍可发言")])
+        .await
+        .expect("owner must be exempt from whole-group ban");
+
+    // Start global OneBot HTTP server so we can demote/ban/unban the local user in pure black-box mode
+    let srv_addr = h
+        .core
+        .configure_onebot_server(OneBotServerConfig {
+            enabled: true,
+            bind_addr: "127.0.0.1:0".into(),
+            access_token: Some("gov-tok".into()),
+            self_bot_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let me_num = h.core.profile().numeric_id;
+
+    // Demote local user to regular Member -> whole-group ban now blocks sending!
+    let demote = h
+        .client
+        .post(format!("http://{srv_addr}/set_group_admin"))
+        .header("Authorization", "Bearer gov-tok")
+        .json(&json!({ "group_id": grp.numeric_id, "user_id": me_num, "enable": false }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(demote["retcode"], 0);
+
+    let err = h
+        .core
+        .send_user_message(&grp.id, vec![MessageSegment::text("普通成员尝试发言")])
+        .await
+        .expect_err("regular member must be blocked during whole-group ban");
+    assert!(
+        err.to_string().contains("全员禁言"),
+        "expected whole-ban error message, got: {err}"
+    );
+
+    // Lift whole-group ban via OneBot -> regular member can send again!
+    assert_eq!(
+        h.call("set_group_whole_ban", json!({ "group_id": grp.numeric_id, "enable": false }))
+            .await["retcode"],
+        0
+    );
+    assert!(!h.core.is_group_whole_banned(&grp.id).unwrap());
+    h.core
+        .send_user_message(&grp.id, vec![MessageSegment::text("解禁后恢复发言")])
+        .await
+        .expect("regular member can send after whole-group ban lifted");
+
+    // Personal mute blocks regular member, lifting personal mute restores sending
+    assert_eq!(
+        h.call(
+            "set_group_ban",
+            json!({ "group_id": grp.numeric_id, "user_id": me_num, "duration": 600 })
+        )
+        .await["retcode"],
+        0
+    );
+    let mute_err = h
+        .core
+        .send_user_message(&grp.id, vec![MessageSegment::text("个人禁言中尝试发言")])
+        .await
+        .expect_err("individually muted member must be blocked");
+    assert!(
+        mute_err.to_string().contains("禁言中"),
+        "expected personal mute error message, got: {mute_err}"
+    );
+
+    assert_eq!(
+        h.call(
+            "set_group_ban",
+            json!({ "group_id": grp.numeric_id, "user_id": me_num, "duration": 0 })
+        )
+        .await["retcode"],
+        0
+    );
+    h.core
+        .send_user_message(&grp.id, vec![MessageSegment::text("解除个人禁言后发言")])
+        .await
+        .expect("member can send after personal mute lifted");
+
+    // Verify all 3 new UiEvents were actually emitted over the live broadcast channel
+    let mut saw_ann = false;
+    let mut saw_ess = false;
+    let mut saw_whole_ban = false;
+    while let Ok(ev) = ui_rx.try_recv() {
+        match ev {
+            UiEvent::GroupAnnouncementsUpdated { group_id, .. } if group_id == grp.id => {
+                saw_ann = true;
+            }
+            UiEvent::GroupEssencesUpdated { group_id, .. } if group_id == grp.id => {
+                saw_ess = true;
+            }
+            UiEvent::GroupWholeBanUpdated { group_id, .. } if group_id == grp.id => {
+                saw_whole_ban = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_ann, "must emit UiEvent::GroupAnnouncementsUpdated");
+    assert!(saw_ess, "must emit UiEvent::GroupEssencesUpdated");
+    assert!(saw_whole_ban, "must emit UiEvent::GroupWholeBanUpdated");
+
+    h.teardown().await;
+}

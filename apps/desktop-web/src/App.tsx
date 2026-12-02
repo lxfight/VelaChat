@@ -6,6 +6,8 @@ import {
   type BotConnectionState,
   type ChatMessage,
   type Conversation,
+  type ForwardNode,
+  type GroupAnnouncement,
   type GroupMember,
   type MessageReaction,
   type ProtocolLogEntry,
@@ -52,6 +54,9 @@ export default function App() {
   const [bots, setBots] = useState<[BotConfig, BotConnectionState][]>([]);
   const [messagesByConv, setMessagesByConv] = useState<Record<string, ChatMessage[]>>({});
   const [membersByGroup, setMembersByGroup] = useState<Record<string, GroupMember[]>>({});
+  const [announcementsByGroup, setAnnouncementsByGroup] = useState<Record<string, GroupAnnouncement[]>>({});
+  const [essencesByGroup, setEssencesByGroup] = useState<Record<string, string[]>>({});
+  const [wholeBanByGroup, setWholeBanByGroup] = useState<Record<string, boolean>>({});
   const [reactionsByMsg, setReactionsByMsg] = useState<Record<string, MessageReaction[]>>({});
   const [groupTickets, setGroupTickets] = useState<Record<string, string>>({});
   const [protocolLogs, setProtocolLogs] = useState<ProtocolLogEntry[]>([]);
@@ -211,6 +216,21 @@ export default function App() {
             delete next[p.conversation_id];
             return next;
           });
+          setAnnouncementsByGroup((prev) => {
+            const next = { ...prev };
+            delete next[p.conversation_id];
+            return next;
+          });
+          setEssencesByGroup((prev) => {
+            const next = { ...prev };
+            delete next[p.conversation_id];
+            return next;
+          });
+          setWholeBanByGroup((prev) => {
+            const next = { ...prev };
+            delete next[p.conversation_id];
+            return next;
+          });
         } else if ('MessageAppended' in ev) {
           const msg = ev.MessageAppended as ChatMessage;
           setMessagesByConv((prev) => {
@@ -253,6 +273,15 @@ export default function App() {
         } else if ('GroupMembersUpdated' in ev) {
           const p = ev.GroupMembersUpdated as { group_id: string; members: GroupMember[] };
           setMembersByGroup((prev) => ({ ...prev, [p.group_id]: p.members }));
+        } else if ('GroupAnnouncementsUpdated' in ev) {
+          const p = ev.GroupAnnouncementsUpdated as { group_id: string; announcements: GroupAnnouncement[] };
+          setAnnouncementsByGroup((prev) => ({ ...prev, [p.group_id]: p.announcements }));
+        } else if ('GroupEssencesUpdated' in ev) {
+          const p = ev.GroupEssencesUpdated as { group_id: string; message_ids: string[] };
+          setEssencesByGroup((prev) => ({ ...prev, [p.group_id]: p.message_ids }));
+        } else if ('GroupWholeBanUpdated' in ev) {
+          const p = ev.GroupWholeBanUpdated as { group_id: string; enabled: boolean };
+          setWholeBanByGroup((prev) => ({ ...prev, [p.group_id]: p.enabled }));
         } else if ('GroupTicketGenerated' in ev) {
           const p = ev.GroupTicketGenerated as { group_id: string; ticket: string };
           setGroupTickets((prev) => ({ ...prev, [p.group_id]: p.ticket }));
@@ -305,6 +334,9 @@ export default function App() {
       setSelectedBotId(snap.bots[0]?.[0].id || null);
       setMessagesByConv(snap.messages_by_conv);
       setMembersByGroup(snap.members_by_group);
+      setAnnouncementsByGroup(snap.announcements_by_group || {});
+      setEssencesByGroup(snap.essences_by_group || {});
+      setWholeBanByGroup(snap.whole_ban_by_group || {});
       setReactionsByMsg(snap.reactions_by_msg);
       setGroupTickets(snap.group_tickets);
       setMediaBaseUrl(snap.media_base_url);
@@ -380,10 +412,21 @@ export default function App() {
     setActiveModal({ kind: 'lightbox', items, index });
   }, []);
 
+  const handleOpenForwardDetail = useCallback((nodes: ForwardNode[], title?: string) => {
+    setActiveModal({ kind: 'forward-detail', nodes, title });
+  }, []);
+
   const currentConv = useMemo(
     () => conversations.find((c) => c.id === selectedConvId) || conversations[0] || null,
     [conversations, selectedConvId]
   );
+  const currentMyGroupRole = useMemo(() => {
+    if (!currentConv || !profile) return 'member' as const;
+    return (
+      (membersByGroup[currentConv.id] || []).find((m) => m.user_id === profile.id)?.role ||
+      ('member' as const)
+    );
+  }, [currentConv, membersByGroup, profile]);
   const totalUnread = useMemo(
     () => conversations.reduce((acc, c) => acc + (c.muted ? 0 : c.unread_count), 0),
     [conversations]
@@ -528,6 +571,9 @@ export default function App() {
             onJumpToMessageInConv={(cid, mid) => void handleJumpToMessageInConv(cid, mid)}
             onLoadOlderMessages={handleLoadOlderMessages}
             messagesByConv={messagesByConv}
+            announcementsByGroup={announcementsByGroup}
+            essencesByGroup={essencesByGroup}
+            wholeBanByGroup={wholeBanByGroup}
             reactionsByMsg={reactionsByMsg}
             mediaBaseUrl={mediaBaseUrl}
             highlightMsgId={highlightMsgId}
@@ -542,6 +588,18 @@ export default function App() {
             onOpenModal={(kind) => setActiveModal({ kind })}
             onOpenHistory={handleOpenHistory}
             onOpenLightbox={handleOpenLightbox}
+            onOpenForwardDetail={handleOpenForwardDetail}
+            onOpenBotDm={async (botId) => {
+              try {
+                await dispatchCommand({ OpenPrivateBotChat: { bot_id: botId } });
+              } catch (err) {
+                showToast(`打开私聊失败: ${String(err)}`, 'error');
+              }
+            }}
+            onOpenBotWorkbench={(botId) => {
+              setSelectedBotId(botId);
+              setActiveNav('bots');
+            }}
             onConfirm={setConfirmState}
             onToast={showToast}
           />
@@ -586,6 +644,7 @@ export default function App() {
           <HistoryModal
             conversation={currentConv}
             messages={messagesByConv[currentConv.id] || []}
+            essenceMsgIds={essencesByGroup[currentConv.id] || []}
             entities={entities}
             mediaBaseUrl={mediaBaseUrl}
             splitRatio={layout.historySplitRatio}
@@ -617,12 +676,15 @@ export default function App() {
           <Modals
             modal={modalPresence.rendered}
             isExiting={modalPresence.isExiting}
+            isDark={effectiveTheme === 'dark'}
             onClose={() => setActiveModal(null)}
             profile={profile}
             settings={settings}
             onUpdateSettings={setSettings}
             currentConv={currentConv}
             currentMembers={currentConv ? membersByGroup[currentConv.id] || [] : []}
+            currentAnnouncements={currentConv ? announcementsByGroup[currentConv.id] || [] : []}
+            myGroupRole={currentMyGroupRole}
             bots={bots}
             groupTickets={groupTickets}
             mediaBaseUrl={mediaBaseUrl}
@@ -634,6 +696,8 @@ export default function App() {
               pendingP2pUpgradeRef.current = true;
             }}
             onSwitchToBots={() => setActiveNav('bots')}
+            onOpenLightbox={handleOpenLightbox}
+            onConfirm={setConfirmState}
             onToast={showToast}
           />
         </div>

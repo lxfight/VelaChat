@@ -20,6 +20,7 @@ import type { LightboxImageItem } from './ChatView';
 interface HistoryModalProps {
   conversation: Conversation;
   messages: ChatMessage[];
+  essenceMsgIds?: string[];
   entities: EntityRegistry;
   mediaBaseUrl: string;
   splitRatio: number;
@@ -31,7 +32,7 @@ interface HistoryModalProps {
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
-type HistoryTab = 'all' | 'image' | 'file' | 'link' | 'bot';
+type HistoryTab = 'all' | 'essence' | 'image' | 'file' | 'link' | 'bot';
 type DateRange = 'all' | 'today' | 'week';
 
 function highlightMatch(text: string, q: string): React.ReactNode {
@@ -52,6 +53,7 @@ function highlightMatch(text: string, q: string): React.ReactNode {
 export function HistoryModal({
   conversation,
   messages,
+  essenceMsgIds = [],
   entities,
   mediaBaseUrl,
   splitRatio,
@@ -69,6 +71,8 @@ export function HistoryModal({
   const [senderFilter, setSenderFilter] = useState('all');
   const [dateFilter, setDateFilter] = useState<DateRange>('all');
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
+
+  const essenceSet = useMemo(() => new Set(essenceMsgIds), [essenceMsgIds]);
 
   const resolvedConv = useMemo(
     () => entities.resolveConversation(conversation),
@@ -92,6 +96,7 @@ export function HistoryModal({
     const nowMs = Date.now();
     return messages
       .filter((m) => {
+        if (tab === 'essence' && !essenceSet.has(m.id)) return false;
         if (tab === 'image' && !m.segments.some((s) => s.type === 'image')) return false;
         if (tab === 'file' && !m.segments.some((s) => s.type === 'file')) return false;
         if (tab === 'link') {
@@ -111,7 +116,7 @@ export function HistoryModal({
       })
       .slice()
       .reverse();
-  }, [messages, entities, tab, query, senderFilter, dateFilter]);
+  }, [messages, entities, essenceSet, tab, query, senderFilter, dateFilter]);
 
   const grouped = useMemo(() => {
     const groups: { date: string; items: ChatMessage[] }[] = [];
@@ -241,6 +246,9 @@ export function HistoryModal({
         <div className="flex items-center gap-1.5">
           {([
             ['all', '全部'],
+            ...(conversation.kind === 'group'
+              ? ([['essence', essenceSet.size > 0 ? `★ 精华 (${essenceSet.size})` : '★ 精华']] as const)
+              : []),
             ['image', '图片'],
             ['file', '文件'],
             ['link', '链接'],

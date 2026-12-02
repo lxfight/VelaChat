@@ -14,8 +14,9 @@ use tauri_plugin_opener::OpenerExt;
 use tracing_subscriber::EnvFilter;
 use vela_core::{CoreConfig, VelaCore};
 use vela_protocol::{
-    AppCommand, AppSettings, BotConfig, BotConnectionState, ChatMessage, Conversation, GroupMember,
-    MessageReaction, MessageSegment, MessageStatus, UiEvent, UserProfile,
+    AppCommand, AppSettings, BotConfig, BotConnectionState, ChatMessage, Conversation,
+    ConversationKind, GroupAnnouncement, GroupMember, MessageReaction, MessageSegment,
+    MessageStatus, UiEvent, UserProfile,
 };
 
 struct AppState {
@@ -30,6 +31,9 @@ struct InitialSnapshotDto {
     bots: Vec<(BotConfig, BotConnectionState)>,
     messages_by_conv: HashMap<String, Vec<ChatMessage>>,
     members_by_group: HashMap<String, Vec<GroupMember>>,
+    announcements_by_group: HashMap<String, Vec<GroupAnnouncement>>,
+    essences_by_group: HashMap<String, Vec<String>>,
+    whole_ban_by_group: HashMap<String, bool>,
     reactions_by_msg: HashMap<String, Vec<MessageReaction>>,
     group_tickets: HashMap<String, String>,
     media_base_url: String,
@@ -57,6 +61,9 @@ async fn get_snapshot(state: State<'_, Arc<AppState>>) -> Result<InitialSnapshot
 
     let mut messages_by_conv = HashMap::new();
     let mut members_by_group = HashMap::new();
+    let mut announcements_by_group = HashMap::new();
+    let mut essences_by_group = HashMap::new();
+    let mut whole_ban_by_group = HashMap::new();
     let mut reactions_by_msg = HashMap::new();
     let mut group_tickets = HashMap::new();
 
@@ -66,6 +73,17 @@ async fn get_snapshot(state: State<'_, Arc<AppState>>) -> Result<InitialSnapshot
         }
         if let Ok(members) = core.list_group_members(&conv.id) {
             members_by_group.insert(conv.id.clone(), members);
+        }
+        if conv.kind == ConversationKind::Group {
+            if let Ok(anns) = core.list_group_announcements(&conv.id) {
+                announcements_by_group.insert(conv.id.clone(), anns);
+            }
+            if let Ok(essences) = core.list_essence_message_ids(&conv.id) {
+                essences_by_group.insert(conv.id.clone(), essences);
+            }
+            if let Ok(banned) = core.is_group_whole_banned(&conv.id) {
+                whole_ban_by_group.insert(conv.id.clone(), banned);
+            }
         }
         if let Ok(rxns) = core.list_reactions(&conv.id) {
             for (mid, list) in rxns {
@@ -84,6 +102,9 @@ async fn get_snapshot(state: State<'_, Arc<AppState>>) -> Result<InitialSnapshot
         bots,
         messages_by_conv,
         members_by_group,
+        announcements_by_group,
+        essences_by_group,
+        whole_ban_by_group,
         reactions_by_msg,
         group_tickets,
         media_base_url: core.media_base_url().to_string(),

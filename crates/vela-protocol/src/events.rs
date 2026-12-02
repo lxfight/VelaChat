@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::bot::{BotConfig, BotConnectionState, OneBotServerConfig, ProtocolLogEntry};
 use crate::model::{
-    AppSettings, ChatMessage, Conversation, GroupMember, MemberRole, MessageReaction,
-    MessageSegment, MessageStatus, UserPresence, UserProfile,
+    AppSettings, ChatMessage, Conversation, GroupAnnouncement, GroupMember, MemberRole,
+    MessageReaction, MessageSegment, MessageStatus, UserPresence, UserProfile,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,6 +16,31 @@ pub enum GovernanceAction {
         announcement: Option<String>,
         #[serde(default)]
         avatar_blob: Option<String>,
+    },
+    CreateAnnouncement {
+        #[serde(default)]
+        id: Option<String>,
+        content: String,
+        #[serde(default)]
+        pinned: bool,
+    },
+    UpdateAnnouncement {
+        id: String,
+        content: String,
+    },
+    PinAnnouncement {
+        id: String,
+        pinned: bool,
+    },
+    DeleteAnnouncement {
+        id: String,
+    },
+    SetWholeBan {
+        enabled: bool,
+    },
+    SetEssenceMessage {
+        message_id: String,
+        add: bool,
     },
     SetMemberRole {
         target_user_id: String,
@@ -164,6 +189,18 @@ pub enum UiEvent {
     GroupMembersUpdated {
         group_id: String,
         members: Vec<GroupMember>,
+    },
+    GroupAnnouncementsUpdated {
+        group_id: String,
+        announcements: Vec<GroupAnnouncement>,
+    },
+    GroupEssencesUpdated {
+        group_id: String,
+        message_ids: Vec<String>,
+    },
+    GroupWholeBanUpdated {
+        group_id: String,
+        enabled: bool,
     },
     GroupTicketGenerated {
         group_id: String,

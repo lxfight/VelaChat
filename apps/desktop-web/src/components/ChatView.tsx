@@ -2,23 +2,31 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   BellOff,
+  Bot as BotIcon,
+  ChevronRight,
   Folder,
   Image as ImageIcon,
   Link2,
-  MoreHorizontal,
+  MessageCircle,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRight,
   Pin,
   Plus,
   Search,
   SendHorizontal,
+  ShieldAlert,
   Smile,
+  Star,
   Users,
+  X,
 } from 'lucide-react';
 import {
   type BlobUploadDto,
   type ChatMessage,
   type Conversation,
+  type ForwardNode,
+  type GroupAnnouncement,
   type MessageReaction,
   type MessageSegment,
   type UserProfile,
@@ -45,6 +53,7 @@ import {
   searchMessages,
 } from '../api';
 import { Avatar } from './Avatar';
+import { GroupInfoDrawer } from './GroupInfoDrawer';
 import { MessageBubble } from './MessageBubble';
 import { SplitHandle } from './SplitHandle';
 import { LAYOUT_LIMITS, type PanelLayoutState } from '../hooks/usePanelLayout';
@@ -83,6 +92,9 @@ interface ChatViewProps {
   onJumpToMessageInConv: (convId: string, msgId: string) => void;
   onLoadOlderMessages: (convId: string) => Promise<number>;
   messagesByConv: Record<string, ChatMessage[]>;
+  announcementsByGroup: Record<string, GroupAnnouncement[]>;
+  essencesByGroup: Record<string, string[]>;
+  wholeBanByGroup: Record<string, boolean>;
   reactionsByMsg: Record<string, MessageReaction[]>;
   mediaBaseUrl: string;
   highlightMsgId: string | null;
@@ -94,9 +106,21 @@ interface ChatViewProps {
   drawerOpen: boolean;
   isNarrowWindow: boolean;
   onUpdateLayout: (patch: Partial<PanelLayoutState>) => void;
-  onOpenModal: (kind: 'create-group' | 'join-ticket' | 'add-bot' | 'p2p-ticket' | 'edit-group' | 'invite-bot') => void;
+  onOpenModal: (
+    kind:
+      | 'create-group'
+      | 'join-ticket'
+      | 'add-bot'
+      | 'p2p-ticket'
+      | 'edit-group'
+      | 'invite-bot'
+      | 'group-announcements'
+  ) => void;
   onOpenHistory: () => void;
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
+  onOpenForwardDetail: (nodes: ForwardNode[], title?: string) => void;
+  onOpenBotDm: (botId: string) => void;
+  onOpenBotWorkbench: (botId: string) => void;
   onConfirm: (cfg: ConfirmDialogState) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -140,6 +164,9 @@ export function ChatView({
   onJumpToMessageInConv,
   onLoadOlderMessages,
   messagesByConv,
+  announcementsByGroup,
+  essencesByGroup,
+  wholeBanByGroup,
   reactionsByMsg,
   mediaBaseUrl,
   highlightMsgId,
@@ -154,6 +181,9 @@ export function ChatView({
   onOpenModal,
   onOpenHistory,
   onOpenLightbox,
+  onOpenForwardDetail,
+  onOpenBotDm,
+  onOpenBotWorkbench,
   onConfirm,
   onToast,
 }: ChatViewProps) {
@@ -161,11 +191,13 @@ export function ChatView({
   const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>('all');
   const [ftsHits, setFtsHits] = useState<ChatMessage[]>([]);
   const [showPlusMenu, setShowPlusMenu] = useState(false);
-  const [memberSearch, setMemberSearch] = useState('');
   const [showEmoji, setShowEmoji] = useState(false);
   const [memberPopoverUserId, setMemberPopoverUserId] = useState<string | null>(null);
+  const [memberPopoverAnchorY, setMemberPopoverAnchorY] = useState<number>(140);
   const [editingCardVal, setEditingCardVal] = useState('');
   const [showCardEdit, setShowCardEdit] = useState(false);
+  const [pinnedBannerDismissed, setPinnedBannerDismissed] = useState<Record<string, string>>({});
+  const [pinnedBannerExpanded, setPinnedBannerExpanded] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
   const [pendingAtts, setPendingAtts] = useState<BlobUploadDto[]>([]);
@@ -211,6 +243,20 @@ export function ChatView({
     () => currentMembers.find((m) => m.id === profile.id)?.role || 'member',
     [currentMembers, profile.id]
   );
+  const currentAnnouncements = useMemo(
+    () => (currentConv && isGroup ? announcementsByGroup[currentConv.id] || [] : []),
+    [announcementsByGroup, currentConv, isGroup]
+  );
+  const pinnedAnnouncement = useMemo(
+    () => currentAnnouncements.find((a) => a.pinned) || null,
+    [currentAnnouncements]
+  );
+  const currentEssenceSet = useMemo(
+    () => new Set(currentConv && isGroup ? essencesByGroup[currentConv.id] || [] : []),
+    [essencesByGroup, currentConv, isGroup]
+  );
+  const currentWholeBan = Boolean(currentConv && isGroup && wholeBanByGroup[currentConv.id]);
+  const isBlockedByWholeBan = currentWholeBan && myGroupRole === 'member';
   const memberPopover = useMemo(
     () =>
       memberPopoverUserId && currentConv
@@ -283,7 +329,7 @@ export function ChatView({
       setShowCardEdit(false);
       setCtxMenu(null);
       setUnreadBelowCount(0);
-      setMemberSearch('');
+      setPinnedBannerExpanded(false);
       nearBottomRef.current = true;
       prevMsgCountRef.current = (messagesByConv[selectedConvId] || []).length;
       setTimeout(() => scrollToBottom(), 0);
@@ -759,19 +805,11 @@ export function ChatView({
     });
   }, [conversations, entities, sidebarQuery, sidebarFilter]);
 
-  const filteredMembers = useMemo(() => {
-    const q = memberSearch.trim().toLowerCase();
-    if (!q) return currentMembers;
-    return currentMembers.filter(
-      (m) =>
-        m.nickname.toLowerCase().includes(q) ||
-        m.displayName.toLowerCase().includes(q) ||
-        String(m.numericId).includes(q)
-    );
-  }, [currentMembers, memberSearch]);
-
-  const openMemberCard = (actor: ResolvedActor) => {
+  const openMemberCard = (actor: ResolvedActor, anchorY?: number) => {
     setMemberPopoverUserId(actor.id);
+    if (typeof anchorY === 'number' && Number.isFinite(anchorY)) {
+      setMemberPopoverAnchorY(anchorY);
+    }
     setEditingCardVal(actor.card || actor.displayName);
     setShowCardEdit(false);
   };
@@ -1230,24 +1268,36 @@ export function ChatView({
           </div>
         ) : (
           <>
-            {/* Top Header */}
+            {/* Top Header (Unified Minimalist Group & Private Layout) */}
             <header
               className="h-14 shrink-0 px-5 flex items-center justify-between gap-2"
               style={{ background: 'var(--v-surface)', borderBottom: '1px solid var(--v-border)' }}
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                {!isGroup && resolvedCurrentConv?.boundBot && (
+                {isGroup ? (
                   <Avatar
-                    blobHash={resolvedCurrentConv.avatarBlob}
+                    blobHash={currentConv.avatar_blob}
                     mediaBaseUrl={mediaBaseUrl}
                     seed={currentConv.id}
-                    name={resolvedCurrentConv.title}
+                    name={resolvedCurrentConv?.title || currentConv.title}
                     size={34}
-                    dotColor={
-                      resolvedCurrentConv.boundBotState?.state === 'connected' ? '#10b981' : '#9ca3af'
-                    }
-                    dotBorderColor="var(--v-surface)"
+                    onClick={() => onUpdateLayout({ chatDrawerOpen: !drawerOpen })}
+                    title="点击查看或收起群信息"
                   />
+                ) : (
+                  resolvedCurrentConv?.boundBot && (
+                    <Avatar
+                      blobHash={resolvedCurrentConv.avatarBlob}
+                      mediaBaseUrl={mediaBaseUrl}
+                      seed={currentConv.id}
+                      name={resolvedCurrentConv.title}
+                      size={34}
+                      dotColor={
+                        resolvedCurrentConv.boundBotState?.state === 'connected' ? '#10b981' : '#9ca3af'
+                      }
+                      dotBorderColor="var(--v-surface)"
+                    />
+                  )
                 )}
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 min-w-0">
@@ -1256,15 +1306,33 @@ export function ChatView({
                     </h1>
                     {isGroup ? (
                       <>
-                        <span className="text-xs shrink-0" style={{ color: 'var(--v-text-muted)' }}>
-                          ({currentMembers.length})
-                        </span>
                         <span
                           className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
-                          style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                          style={{
+                            background:
+                              currentConv.group_mode === 'p2p'
+                                ? 'rgba(16,185,129,0.14)'
+                                : 'var(--v-accent-soft)',
+                            color:
+                              currentConv.group_mode === 'p2p' ? '#10b981' : 'var(--v-accent-text)',
+                          }}
                         >
                           {currentConv.group_mode === 'p2p' ? 'P2P 联机' : '本地群'}
                         </span>
+                        {currentWholeBan && (
+                          <span
+                            title="本群已开启全体禁言，仅群主与管理员可发言"
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                            style={{ background: 'rgba(245,158,11,0.15)', color: '#d97706' }}
+                          >
+                            <ShieldAlert size={10} /> 全员禁言中
+                          </span>
+                        )}
+                        {currentConv.muted && (
+                          <span title="消息免打扰已开启" className="shrink-0">
+                            <BellOff size={12.5} style={{ color: 'var(--v-text-muted)' }} />
+                          </span>
+                        )}
                       </>
                     ) : (
                       resolvedCurrentConv?.boundBot && (
@@ -1286,10 +1354,22 @@ export function ChatView({
                       )
                     )}
                   </div>
-                  {!isGroup && resolvedCurrentConv?.description && (
+                  {isGroup ? (
                     <div className="text-[11px] truncate" style={{ color: 'var(--v-text-muted)' }}>
-                      {resolvedCurrentConv.description}
+                      {(() => {
+                        const botsInGroup = currentMembers.filter((m) => m.kind === 'bot');
+                        const onlineBots = botsInGroup.filter((m) => m.online).length;
+                        return botsInGroup.length > 0
+                          ? `${currentMembers.length} 位成员 · ${onlineBots}/${botsInGroup.length} 个 Bot 在线`
+                          : `${currentMembers.length} 位成员`;
+                      })()}
                     </div>
+                  ) : (
+                    resolvedCurrentConv?.description && (
+                      <div className="text-[11px] truncate" style={{ color: 'var(--v-text-muted)' }}>
+                        {resolvedCurrentConv.description}
+                      </div>
+                    )
                   )}
                 </div>
               </div>
@@ -1305,32 +1385,84 @@ export function ChatView({
                   <Search size={16} />
                 </button>
                 {isGroup && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => onOpenModal('p2p-ticket')}
-                      title="P2P 邀请口令"
-                      className="v-pressable w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
-                      style={{ color: 'var(--v-text-sec)' }}
-                    >
-                      <Link2 size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateLayout({ chatDrawerOpen: !drawerOpen })}
-                      title="群信息与成员 (Ctrl+.)"
-                      className="v-pressable w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
-                      style={{
-                        background: drawerOpen ? 'var(--v-accent-soft)' : 'transparent',
-                        color: drawerOpen ? 'var(--v-accent)' : 'var(--v-text-sec)',
-                      }}
-                    >
-                      <MoreHorizontal size={17} />
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateLayout({ chatDrawerOpen: !drawerOpen })}
+                    title={drawerOpen ? '收起群信息栏 (Ctrl+.)' : '展开群信息栏 (Ctrl+.)'}
+                    className="v-pressable w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
+                    style={{
+                      background: drawerOpen ? 'var(--v-accent-soft)' : 'transparent',
+                      color: drawerOpen ? 'var(--v-accent)' : 'var(--v-text-sec)',
+                    }}
+                  >
+                    <PanelRight size={16} />
+                  </button>
                 )}
               </div>
             </header>
+
+            {/* Telegram-style Pinned Group Announcement Banner (Single Pinned Announcement + All Link) */}
+            {isGroup &&
+              pinnedAnnouncement &&
+              pinnedBannerDismissed[currentConv.id] !==
+                `${pinnedAnnouncement.id}:${pinnedAnnouncement.updated_at}` && (
+                <div
+                  className="shrink-0 px-4 py-1.5 flex items-start gap-2.5 text-xs shadow-2xs"
+                  style={{
+                    background: 'var(--v-surface)',
+                    borderBottom: '1px solid var(--v-border-subtle)',
+                  }}
+                >
+                  <div
+                    onClick={() => setPinnedBannerExpanded((v) => !v)}
+                    className="flex-1 min-w-0 pl-2.5 border-l-[2.5px] cursor-pointer"
+                    style={{ borderColor: 'var(--v-accent)' }}
+                    title={pinnedBannerExpanded ? '点击收起置顶公告' : '点击展开完整置顶公告'}
+                  >
+                    <div
+                      className="inline-flex items-center gap-1 text-[10.5px] font-semibold"
+                      style={{ color: 'var(--v-accent-text)' }}
+                    >
+                      <Pin size={10} />
+                      <span>置顶公告</span>
+                    </div>
+                    <div
+                      className={`text-[12px] leading-snug break-words ${
+                        pinnedBannerExpanded ? 'mt-0.5 whitespace-pre-wrap' : 'truncate'
+                      }`}
+                      style={{ color: 'var(--v-text-sec)' }}
+                    >
+                      {pinnedAnnouncement.content}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenModal('group-announcements')}
+                      title="查看和管理全部群公告"
+                      className="v-pressable inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] cursor-pointer hover:bg-black/5"
+                      style={{ color: 'var(--v-accent-text)' }}
+                    >
+                      <span>全部 ({currentAnnouncements.length})</span>
+                      <ChevronRight size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPinnedBannerDismissed((prev) => ({
+                          ...prev,
+                          [currentConv.id]: `${pinnedAnnouncement.id}:${pinnedAnnouncement.updated_at}`,
+                        }))
+                      }
+                      title="暂时收起横幅（可在右侧群信息栏随时查看）"
+                      className="v-pressable w-6 h-6 rounded-md flex items-center justify-center cursor-pointer hover:bg-black/5"
+                      style={{ color: 'var(--v-text-muted)' }}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              )}
 
             {/* Message Stream (Telegram Style: Centered Reading Column + Sticky Date Pills + Grouped Bubbles) */}
             <div
@@ -1413,6 +1545,7 @@ export function ChatView({
                           isLastInGroup={isLastInGroup}
                           isDark={isDark}
                           isHighlighted={highlightMsgId === m.id}
+                          isEssence={currentEssenceSet.has(m.id)}
                           animateEnter={recentNewMsgIds.has(m.id)}
                           canInspectSender={canInspectSender}
                           currentUserId={profile.id}
@@ -1436,6 +1569,7 @@ export function ChatView({
                           }
                           onJumpToMessage={(mid) => onJumpToMessageInConv(currentConv.id, mid)}
                           onOpenLightbox={onOpenLightbox}
+                          onOpenForward={onOpenForwardDetail}
                           onOpenBlob={(h, fn) => void handleOpenBlob(h, fn)}
                           onSaveBlob={(h, fn) => void handleSaveBlob(h, fn)}
                           onCopyToast={(msg) => onToast(msg, 'success')}
@@ -1461,8 +1595,21 @@ export function ChatView({
               </button>
             )}
 
-            {/* Telegram Compact Floating Pill Auto-Grow Composer */}
+            {/* Telegram Compact Floating Pill Auto-Grow Composer (or Whole-Ban Calm Notice) */}
             <footer className="shrink-0 px-4 pt-1 pb-3">
+              {isBlockedByWholeBan ? (
+                <div
+                  className="max-w-[840px] mx-auto w-full h-[44px] rounded-[22px] px-4 flex items-center justify-center gap-2 text-xs select-none shadow-xs"
+                  style={{
+                    background: 'var(--v-pill-bg)',
+                    border: '1px solid var(--v-border)',
+                    color: 'var(--v-text-muted)',
+                  }}
+                >
+                  <ShieldAlert size={14} style={{ color: '#d97706' }} />
+                  <span>本群已开启全员禁言 · 仅群主与管理员可发言</span>
+                </div>
+              ) : (
               <div className="max-w-[840px] mx-auto w-full relative flex items-end gap-2">
                 {/* @Mention Searchable Popover */}
                 {mentionMatches.length > 0 && (
@@ -1755,6 +1902,7 @@ export function ChatView({
                   <SendHorizontal size={18} className="translate-x-[1px]" />
                 </button>
               </div>
+              )}
             </footer>
           </>
         )}
@@ -1807,200 +1955,33 @@ export function ChatView({
       )}
 
       {currentConv && isGroup && (!isNarrowWindow || overlayDrawerPresence.mounted) && (
-        <aside
-          className={`${
-            isNarrowWindow
-              ? `absolute right-0 top-0 bottom-0 z-30 shadow-2xl ${
-                  overlayDrawerPresence.isExiting ? 'v-drawer-overlay-exit' : 'v-drawer-overlay-enter'
-                }`
-              : 'v-panel-smooth shrink-0'
-          } h-full flex flex-col overflow-hidden`}
-          style={{
-            width: !isNarrowWindow ? (drawerOpen ? drawerWidth : 0) : drawerWidth,
-            opacity: !isNarrowWindow ? (drawerOpen ? 1 : 0) : 1,
-            pointerEvents: !isNarrowWindow && !drawerOpen ? 'none' : 'auto',
-            background: 'var(--v-sidebar)',
-            borderLeft: !isNarrowWindow && !drawerOpen ? 'none' : '1px solid var(--v-border)',
-          }}
-        >
-          {/* Editable Group Summary */}
-          <div className="p-3.5" style={{ borderBottom: '1px solid var(--v-border-subtle)' }}>
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Avatar
-                  blobHash={currentConv.avatar_blob}
-                  mediaBaseUrl={mediaBaseUrl}
-                  seed={currentConv.id}
-                  name={currentConv.title}
-                  size={34}
-                  editable
-                  onClick={() => onOpenModal('edit-group')}
-                  title="点击编辑群信息与头像"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold truncate">{currentConv.title}</div>
-                  <div className="text-[10px]" style={{ color: 'var(--v-text-muted)' }}>
-                    群号: {currentConv.numeric_id}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onOpenModal('edit-group')}
-                className="text-[11px] shrink-0 cursor-pointer hover:underline"
-                style={{ color: 'var(--v-accent-text)' }}
-              >
-                编辑
-              </button>
-            </div>
-            <p className="text-[11px] leading-relaxed break-words" style={{ color: 'var(--v-text-muted)' }}>
-              {currentConv.description || '暂无群简介'}
-            </p>
-          </div>
-
-          {/* Group Announcement */}
-          <div className="p-3.5" style={{ borderBottom: '1px solid var(--v-border-subtle)' }}>
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-xs font-semibold">群公告</span>
-              <button
-                type="button"
-                onClick={() => onOpenModal('edit-group')}
-                className="text-[11px] cursor-pointer hover:underline"
-                style={{ color: 'var(--v-accent-text)' }}
-              >
-                修改
-              </button>
-            </div>
-            <p className="text-xs leading-relaxed line-clamp-3 break-words" style={{ color: 'var(--v-text-sec)' }}>
-              {currentConv.announcement || '暂无群公告'}
-            </p>
-          </div>
-
-          {/* Members with Search Box */}
-          <div className="flex-1 min-h-0 flex flex-col p-3.5 overflow-hidden">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-semibold">群成员 ({currentMembers.length})</span>
-              <button
-                type="button"
-                onClick={() => onOpenModal('invite-bot')}
-                className="text-[11px] cursor-pointer hover:underline"
-                style={{ color: 'var(--v-accent-text)' }}
-              >
-                + Bot
-              </button>
-            </div>
-
-            {currentMembers.length > 3 && (
-              <div
-                className="mb-2 h-7 px-2 rounded-lg flex items-center gap-1.5 shrink-0"
-                style={{ background: 'var(--v-input-bg)' }}
-              >
-                <Search size={12} style={{ color: 'var(--v-text-muted)' }} className="shrink-0" />
-                <input
-                  value={memberSearch}
-                  onChange={(e) => setMemberSearch(e.target.value)}
-                  placeholder="搜索成员..."
-                  className="w-full bg-transparent outline-none text-[11px] select-text"
-                  style={{ color: 'var(--v-text)' }}
-                />
-              </div>
-            )}
-
-            <div className="flex-1 min-h-0 overflow-y-auto vela-scroll space-y-0.5">
-              {filteredMembers.map((mem) => (
-                <div
-                  key={mem.id}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openMemberCard(mem);
-                  }}
-                  className="px-2 py-1.5 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
-                >
-                  <Avatar
-                    blobHash={mem.avatarBlob}
-                    mediaBaseUrl={mediaBaseUrl}
-                    seed={mem.id}
-                    name={mem.displayName}
-                    size={28}
-                    dotColor={mem.online ? '#10b981' : '#9ca3af'}
-                  />
-                  <span className="text-xs truncate flex-1 min-w-0">{mem.displayName}</span>
-                  {mem.role === 'owner' && (
-                    <span className="px-1 rounded text-[9px] shrink-0" style={{ background: '#fef3c7', color: '#b45309' }}>
-                      群主
-                    </span>
-                  )}
-                  {mem.role === 'admin' && (
-                    <span
-                      className="px-1 rounded text-[9px] shrink-0"
-                      style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-                    >
-                      管理
-                    </span>
-                  )}
-                  {mem.kind === 'bot' && (
-                    <span
-                      className="px-1 rounded text-[9px] shrink-0"
-                      style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-                    >
-                      BOT
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="p-3 space-y-1.5" style={{ borderTop: '1px solid var(--v-border-subtle)' }}>
-            <button
-              type="button"
-              onClick={() => onOpenModal('p2p-ticket')}
-              className="w-full py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-              style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-            >
-              P2P 邀请口令
-            </button>
-            <div className="flex gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  void dispatchCommand({
-                    SetConversationFlags: { conversation_id: currentConv.id, pinned: !currentConv.pinned, muted: null },
-                  }).catch((err) => onToast(`操作失败: ${String(err)}`, 'error'))
-                }
-                className="flex-1 py-1.5 rounded-lg text-[11px] cursor-pointer"
-                style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
-              >
-                {currentConv.pinned ? '取消置顶' : '置顶群聊'}
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const md = await exportConversationMarkdown(currentConv.id);
-                    await navigator.clipboard.writeText(md);
-                    onToast('已导出本群 Markdown 记录到剪贴板', 'success');
-                  } catch (err) {
-                    onToast(`导出失败: ${String(err)}`, 'error');
-                  }
-                }}
-                className="flex-1 py-1.5 rounded-lg text-[11px] cursor-pointer"
-                style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
-              >
-                导出记录
-              </button>
-            </div>
-          </div>
-        </aside>
+        <GroupInfoDrawer
+          conversation={currentConv}
+          profile={profile}
+          members={currentMembers}
+          announcements={currentAnnouncements}
+          wholeBan={currentWholeBan}
+          myGroupRole={myGroupRole}
+          mediaBaseUrl={mediaBaseUrl}
+          width={drawerWidth}
+          open={drawerOpen}
+          isNarrowWindow={isNarrowWindow}
+          isOverlayExiting={overlayDrawerPresence.isExiting}
+          onOpenModal={(kind) => onOpenModal(kind)}
+          onInspectMember={(actor, anchorY) => openMemberCard(actor, anchorY)}
+          onConfirm={onConfirm}
+          onToast={onToast}
+        />
       )}
 
-      {/* Member Card Governance Popover (Live-Resolved via EntityRegistry!) */}
+      {/* Anchor-Aware Member Card Governance Popover (Live-Resolved via EntityRegistry!) */}
       {memberPopover && currentConv && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="v-popover-down absolute z-40 top-[128px] w-72 rounded-2xl p-4 shadow-2xl space-y-3"
+          className="v-popover-down fixed z-40 w-72 rounded-2xl p-4 shadow-2xl space-y-3"
           style={{
-            right: drawerOpen ? drawerWidth + 12 : 16,
+            right: drawerOpen ? drawerWidth + 14 : 18,
+            top: Math.max(52, Math.min(memberPopoverAnchorY - 24, window.innerHeight - 330)),
             background: 'var(--v-modal-bg)',
             border: '1px solid var(--v-border)',
           }}
@@ -2119,11 +2100,40 @@ export function ChatView({
                 insertAtCursor(`@${memberPopover.displayName} `);
                 setMemberPopoverUserId(null);
               }}
-              className="py-1.5 rounded-lg cursor-pointer hover:opacity-85"
+              className="v-pressable py-1.5 rounded-lg cursor-pointer hover:opacity-85"
               style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
             >
               @提及
             </button>
+
+            {memberPopover.kind === 'bot' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const bid = memberPopover.id;
+                    setMemberPopoverUserId(null);
+                    onOpenBotDm(bid);
+                  }}
+                  className="v-pressable py-1.5 rounded-lg flex items-center justify-center gap-1 cursor-pointer hover:opacity-85"
+                  style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
+                >
+                  <MessageCircle size={12} /> 发私聊
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const bid = memberPopover.id;
+                    setMemberPopoverUserId(null);
+                    onOpenBotWorkbench(bid);
+                  }}
+                  className="v-pressable py-1.5 rounded-lg flex items-center justify-center gap-1 cursor-pointer hover:opacity-85"
+                  style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+                >
+                  <BotIcon size={12} /> Bot 工作台
+                </button>
+              </>
+            )}
 
             {memberPopover.role !== 'owner' &&
               memberPopover.id !== profile.id &&
@@ -2249,14 +2259,16 @@ export function ChatView({
           ctxMenu.kind === 'msg' &&
           ctxMenu.msg.status !== 'recalled' &&
           ctxMenu.msg.status !== 'streaming';
+        const showEssenceBtn =
+          showRxnBar &&
+          isGroup &&
+          (myGroupRole === 'owner' || myGroupRole === 'admin');
         const menuW = showRxnBar ? 228 : 176;
         const menuH =
           ctxMenu.kind === 'conv'
             ? 248
             : showRxnBar
-            ? ctxMenu.msg.sender_id === profile.id
-              ? 206
-              : 174
+            ? (ctxMenu.msg.sender_id === profile.id ? 206 : 174) + (showEssenceBtn ? 34 : 0)
             : 112;
         const flipX = ctxMenu.x + menuW > window.innerWidth - 8;
         const flipY = ctxMenu.y + menuH > window.innerHeight - 8;
@@ -2474,6 +2486,39 @@ export function ChatView({
                 >
                   复制原文
                 </button>
+                {showEssenceBtn && (() => {
+                  const alreadyEssence = currentEssenceSet.has(ctxMenu.msg.id);
+                  return (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const targetConvId = ctxMenu.convId;
+                        const targetMsgId = ctxMenu.msg.id;
+                        setCtxMenu(null);
+                        try {
+                          await dispatchCommand({
+                            ApplyGovernance: {
+                              group_id: targetConvId,
+                              action: {
+                                kind: 'set_essence_message',
+                                message_id: targetMsgId,
+                                add: !alreadyEssence,
+                              },
+                            },
+                          });
+                          onToast(alreadyEssence ? '已取消群精华消息' : '已设为群精华消息', 'success');
+                        } catch (err) {
+                          onToast(`设置精华失败: ${String(err)}`, 'error');
+                        }
+                      }}
+                      className="w-full px-3.5 py-2 text-left cursor-pointer hover:bg-black/5 flex items-center gap-1.5"
+                      style={{ color: alreadyEssence ? 'var(--v-text-sec)' : '#d97706' }}
+                    >
+                      <Star size={12} fill={alreadyEssence ? 'none' : 'currentColor'} />
+                      <span>{alreadyEssence ? '取消精华消息' : '设为精华消息'}</span>
+                    </button>
+                  );
+                })()}
                 <div className="my-1" style={{ borderTop: '1px solid var(--v-border-subtle)' }} />
                 {ctxMenu.msg.sender_id === profile.id && ctxMenu.msg.status !== 'recalled' && (
                   <button

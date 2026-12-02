@@ -6,7 +6,10 @@ import {
   type BotConnectionState,
   type BotProtocolMode,
   type Conversation,
+  type ForwardNode,
+  type GroupAnnouncement,
   type GroupMember,
+  type MemberRole,
   type UserPresence,
   type UserProfile,
   protocolBadge,
@@ -21,11 +24,16 @@ import {
 } from '../api';
 import { Avatar } from './Avatar';
 import { AvatarCropModal } from './AvatarCropModal';
+import { ForwardDetailModal } from './ForwardDetailModal';
+import { GroupAnnouncementsModal } from './GroupAnnouncementsModal';
+import type { ConfirmDialogState } from './ConfirmModal';
 import type { LightboxImageItem } from './ChatView';
 
 export type ActiveModal =
   | { kind: 'profile' }
   | { kind: 'edit-group' }
+  | { kind: 'group-announcements' }
+  | { kind: 'forward-detail'; nodes: ForwardNode[]; title?: string }
   | { kind: 'create-group' }
   | { kind: 'join-ticket' }
   | { kind: 'p2p-ticket' }
@@ -37,12 +45,15 @@ export type ActiveModal =
 interface ModalsProps {
   modal: ActiveModal;
   isExiting?: boolean;
+  isDark: boolean;
   onClose: () => void;
   profile: UserProfile;
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings) => void;
   currentConv: Conversation | null;
   currentMembers: GroupMember[];
+  currentAnnouncements: GroupAnnouncement[];
+  myGroupRole: MemberRole;
   bots: [BotConfig, BotConnectionState][];
   groupTickets: Record<string, string>;
   mediaBaseUrl: string;
@@ -52,6 +63,8 @@ interface ModalsProps {
   onRefreshBlobBytes: () => Promise<void>;
   onAfterCreateGroupP2p: () => void;
   onSwitchToBots: () => void;
+  onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
+  onConfirm: (cfg: ConfirmDialogState) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -304,12 +317,15 @@ function LightboxView({
 export function Modals({
   modal,
   isExiting = false,
+  isDark,
   onClose,
   profile,
   settings,
   onUpdateSettings,
   currentConv,
   currentMembers,
+  currentAnnouncements,
+  myGroupRole,
   bots,
   groupTickets,
   mediaBaseUrl,
@@ -319,6 +335,8 @@ export function Modals({
   onRefreshBlobBytes,
   onAfterCreateGroupP2p,
   onSwitchToBots,
+  onOpenLightbox,
+  onConfirm,
   onToast,
 }: ModalsProps) {
   // Profile state
@@ -332,7 +350,6 @@ export function Modals({
   const myMember = currentMembers.find((m) => m.user_id === profile.id);
   const [egTitle, setEgTitle] = useState(currentConv?.title || '');
   const [egDesc, setEgDesc] = useState(currentConv?.description || '');
-  const [egAnn, setEgAnn] = useState(currentConv?.announcement || '');
   const [egCard, setEgCard] = useState(myMember?.card || myMember?.nickname || profile.nickname);
   const [egAvatar, setEgAvatar] = useState<string | null>(currentConv?.avatar_blob || null);
   const [showGroupCrop, setShowGroupCrop] = useState(false);
@@ -367,6 +384,35 @@ export function Modals({
         initialIndex={modal.index}
         isExiting={isExiting}
         onClose={onClose}
+        onToast={onToast}
+      />
+    );
+  }
+
+  if (modal.kind === 'group-announcements' && currentConv) {
+    return (
+      <GroupAnnouncementsModal
+        conversation={currentConv}
+        announcements={currentAnnouncements}
+        canManage={myGroupRole === 'owner' || myGroupRole === 'admin'}
+        isExiting={isExiting}
+        onClose={onClose}
+        onConfirm={onConfirm}
+        onToast={onToast}
+      />
+    );
+  }
+
+  if (modal.kind === 'forward-detail') {
+    return (
+      <ForwardDetailModal
+        nodes={modal.nodes}
+        title={modal.title}
+        mediaBaseUrl={mediaBaseUrl}
+        isDark={isDark}
+        isExiting={isExiting}
+        onClose={onClose}
+        onOpenLightbox={onOpenLightbox}
         onToast={onToast}
       />
     );
@@ -579,22 +625,11 @@ export function Modals({
               <label className="block mb-1" style={{ color: 'var(--v-text-sec)' }}>
                 群简介
               </label>
-              <input
-                value={egDesc}
-                onChange={(e) => setEgDesc(e.target.value)}
-                className="w-full h-9 px-3 rounded-lg outline-none select-text"
-                style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
-              />
-            </div>
-
-            <div>
-              <label className="block mb-1" style={{ color: 'var(--v-text-sec)' }}>
-                群公告
-              </label>
               <textarea
                 rows={3}
-                value={egAnn}
-                onChange={(e) => setEgAnn(e.target.value)}
+                value={egDesc}
+                onChange={(e) => setEgDesc(e.target.value)}
+                placeholder="介绍一下这个群的主题或用途..."
                 className="w-full p-2.5 rounded-lg outline-none resize-none select-text"
                 style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
               />
@@ -620,7 +655,7 @@ export function Modals({
                           kind: 'update_group_info',
                           title: egTitle.trim() || null,
                           description: egDesc.trim(),
-                          announcement: egAnn.trim(),
+                          announcement: null,
                           avatar_blob: egAvatar ?? '',
                         },
                       },

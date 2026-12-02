@@ -197,6 +197,18 @@ pub struct MessageReaction {
     pub timestamp: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAnnouncement {
+    pub id: String,
+    pub group_id: String,
+    pub content: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupModerationState {
     pub group_id: String,

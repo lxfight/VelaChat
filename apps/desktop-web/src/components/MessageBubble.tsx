@@ -1,7 +1,8 @@
 import React from 'react';
-import { Check, CheckCheck, Clock, Download, ExternalLink, AlertCircle } from 'lucide-react';
+import { Check, CheckCheck, ChevronRight, Clock, Download, ExternalLink, AlertCircle, Star } from 'lucide-react';
 import {
   type ChatMessage,
+  type ForwardNode,
   type MessageReaction,
   type MessageSegment,
   formatTimeHM,
@@ -22,6 +23,7 @@ interface MessageBubbleProps {
   isLastInGroup: boolean;
   isDark: boolean;
   isHighlighted: boolean;
+  isEssence?: boolean;
   animateEnter?: boolean;
   canInspectSender: boolean;
   currentUserId: string;
@@ -30,12 +32,13 @@ interface MessageBubbleProps {
   reactions: MessageReaction[];
   mediaBaseUrl: string;
   conversationImages: LightboxImageItem[];
-  onInspectSender: (actor: ResolvedActor) => void;
+  onInspectSender: (actor: ResolvedActor, anchorY?: number) => void;
   onReply: (msg: ChatMessage) => void;
   onToggleReaction: (msgId: string, emoji: string) => void;
   onOpenContextMenu: (msg: ChatMessage, x: number, y: number) => void;
   onJumpToMessage: (msgId: string) => void;
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
+  onOpenForward?: (nodes: ForwardNode[], title?: string) => void;
   onOpenBlob: (blobHash: string | null, filename: string) => void;
   onSaveBlob: (blobHash: string | null, filename: string) => void;
   onCopyToast: (msg: string) => void;
@@ -70,6 +73,7 @@ export function MessageBubble({
   isLastInGroup,
   isDark,
   isHighlighted,
+  isEssence = false,
   animateEnter = false,
   canInspectSender,
   currentUserId,
@@ -84,6 +88,7 @@ export function MessageBubble({
   onOpenContextMenu,
   onJumpToMessage,
   onOpenLightbox,
+  onOpenForward,
   onOpenBlob,
   onSaveBlob,
   onCopyToast,
@@ -194,7 +199,7 @@ export function MessageBubble({
                 canInspectSender
                   ? (e) => {
                       e.stopPropagation();
-                      onInspectSender(sender);
+                      onInspectSender(sender, e.clientY);
                     }
                   : undefined
               }
@@ -265,7 +270,7 @@ export function MessageBubble({
                         canInspectSender
                           ? (e) => {
                               e.stopPropagation();
-                              onInspectSender(sender);
+                              onInspectSender(sender, e.clientY);
                             }
                           : undefined
                       }
@@ -326,6 +331,11 @@ export function MessageBubble({
                   className="absolute right-2 bottom-2 px-1.5 py-0.5 rounded-full flex items-center gap-1 text-[10.5px] text-white backdrop-blur-[2px]"
                   style={{ background: 'rgba(15, 23, 42, 0.56)' }}
                 >
+                  {isEssence && (
+                    <span className="inline-flex items-center gap-0.5 text-[9.5px] font-medium text-amber-300">
+                      <Star size={9.5} fill="currentColor" /> 精华
+                    </span>
+                  )}
                   <span>{timeLabel}</span>
                   {isMe && <StatusGlyph status={m.status} color="#ffffff" />}
                 </div>
@@ -340,7 +350,7 @@ export function MessageBubble({
                         canInspectSender
                           ? (e) => {
                               e.stopPropagation();
-                              onInspectSender(sender);
+                              onInspectSender(sender, e.clientY);
                             }
                           : undefined
                       }
@@ -422,9 +432,17 @@ export function MessageBubble({
                       />
                     </div>
                     <span
-                      className="ml-auto flex items-center gap-0.5 text-[10.5px] leading-none pb-[2px] shrink-0 select-none"
+                      className="ml-auto flex items-center gap-1 text-[10.5px] leading-none pb-[2px] shrink-0 select-none"
                       style={{ color: metaColor }}
                     >
+                      {isEssence && (
+                        <span
+                          className="inline-flex items-center gap-0.5 px-1 py-[1px] rounded text-[9.5px] font-medium"
+                          style={{ background: 'rgba(245, 158, 11, 0.16)', color: '#d97706' }}
+                        >
+                          <Star size={9} fill="currentColor" /> 精华
+                        </span>
+                      )}
                       <span>{timeLabel}</span>
                       {isMe && <StatusGlyph status={m.status} color={metaColor} />}
                     </span>
@@ -631,26 +649,46 @@ export function MessageBubble({
                       </div>
                     ))}
 
-                    {/* Forwarded Messages Preview */}
+                    {/* Forwarded Messages Preview (Clickable -> Full Reader Modal) */}
                     {forwardSegs.map((fwSeg, fi) => (
                       <div
                         key={fi}
-                        className="mt-1.5 p-2.5 rounded-xl text-xs space-y-1 border-l-[3px]"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenForward?.(fwSeg.nodes, '合并转发聊天记录');
+                        }}
+                        title="点击查看完整合并转发内容"
+                        className="mt-1.5 p-2.5 rounded-xl text-xs space-y-1 border-l-[3px] cursor-pointer transition-opacity hover:opacity-85"
                         style={{
                           borderColor: 'var(--v-accent)',
                           background: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.04)',
                         }}
                       >
-                        <div className="font-semibold">合并转发 ({fwSeg.nodes.length} 条)</div>
+                        <div className="font-semibold flex items-center justify-between gap-2">
+                          <span>合并转发聊天记录</span>
+                          <span className="text-[10.5px] font-normal opacity-75">
+                            {fwSeg.nodes.length} 条
+                          </span>
+                        </div>
                         {fwSeg.nodes.slice(0, 4).map((n, ni) => (
-                          <div key={ni} className="truncate opacity-85">
+                          <div key={ni} className="truncate opacity-85 text-[11.5px]">
                             {n.sender_name}: {plainPreview(n.content)}
                           </div>
                         ))}
+                        <div
+                          className="pt-1 mt-1 flex items-center justify-between text-[10.5px] font-medium"
+                          style={{
+                            borderTop: '1px solid var(--v-border-subtle)',
+                            color: 'var(--v-accent-text)',
+                          }}
+                        >
+                          <span>查看全部 {fwSeg.nodes.length} 条内容</span>
+                          <ChevronRight size={11.5} />
+                        </div>
                       </div>
                     ))}
 
-                    {/* Bottom In-Bubble Footer: Reactions (left) + Timestamp & Status (right) */}
+                    {/* Bottom In-Bubble Footer: Reactions (left) + Essence/Timestamp/Status (right) */}
                     <div className="mt-1 flex items-end justify-between gap-2.5 min-h-[15px]">
                       <div className="flex flex-wrap gap-1">
                         {Array.from(rxnSummary.entries()).map(([em, info]) => (
@@ -679,6 +717,14 @@ export function MessageBubble({
                         className="ml-auto flex items-center gap-1 text-[10.5px] leading-none shrink-0 select-none"
                         style={{ color: metaColor }}
                       >
+                        {isEssence && (
+                          <span
+                            className="inline-flex items-center gap-0.5 px-1 py-[1px] rounded text-[9.5px] font-medium"
+                            style={{ background: 'rgba(245, 158, 11, 0.16)', color: '#d97706' }}
+                          >
+                            <Star size={9} fill="currentColor" /> 精华
+                          </span>
+                        )}
                         {isStreaming && (
                           <span className="text-[10px] mr-0.5" style={{ color: 'var(--v-accent-text)' }}>
                             流式生成中

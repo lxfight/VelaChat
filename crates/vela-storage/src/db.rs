@@ -7,9 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use vela_protocol::{
     ActorProfileSync, AppSettings, AvatarPatch, BotConfig, BotProtocolMode, ChatMessage,
-    Conversation, ConversationKind, GroupMember, GroupMode, GroupModerationState, IdentityBackup,
-    LocalKeypair, MemberRole, MessageReaction, MessageSegment, MessageStatus, SenderKind,
-    UserPresence, UserProfile, deterministic_numeric_id,
+    Conversation, ConversationKind, GroupAnnouncement, GroupMember, GroupMode,
+    GroupModerationState, IdentityBackup, LocalKeypair, MemberRole, MessageReaction,
+    MessageSegment, MessageStatus, SenderKind, UserPresence, UserProfile, deterministic_numeric_id,
 };
 
 use crate::blobs::{BlobError, BlobMeta, BlobStore};
@@ -231,6 +231,21 @@ impl Storage {
                     FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS group_announcements (
+                    id TEXT PRIMARY KEY,
+                    group_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    author_id TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    FOREIGN KEY (group_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_group_announcements_grp
+                    ON group_announcements(group_id, pinned DESC, updated_at DESC);
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     message_id UNINDEXED,
                     conversation_id UNINDEXED,
@@ -238,7 +253,7 @@ impl Storage {
                     plain_text
                 );
 
-                INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '4');
+                INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '5');
                 ",
             )?;
             ensure_column(conn, "local_identity", "bio", "TEXT NOT NULL DEFAULT ''")?;
@@ -249,6 +264,17 @@ impl Storage {
             ensure_column(conn, "bots", "avatar_blob", "TEXT")?;
             ensure_column(conn, "bots", "protocol_mode", "TEXT NOT NULL DEFAULT 'reverse_ws'")?;
             ensure_column(conn, "bots", "http_post_url", "TEXT")?;
+            // Idempotent migration: promote legacy single `conversations.announcement` into `group_announcements`
+            conn.execute(
+                "INSERT INTO group_announcements (id, group_id, content, author_id, author_name, pinned, created_at, updated_at)
+                 SELECT 'legacy-' || c.id, c.id, c.announcement, COALESCE(li.public_hex, 'system'), COALESCE(li.nickname, '群主'), 1, c.created_at, COALESCE(NULLIF(c.last_message_at, 0), c.created_at)
+                 FROM conversations c
+                 LEFT JOIN local_identity li ON li.singleton = 1
+                 WHERE c.kind = 'group'
+                   AND TRIM(c.announcement) != ''
+                   AND NOT EXISTS (SELECT 1 FROM group_announcements ga WHERE ga.group_id = c.id)",
+                [],
+            )?;
             ensure_column(conn, "bots", "stream_enabled", "INTEGER NOT NULL DEFAULT 1")?;
             ensure_column(conn, "group_members", "avatar_blob", "TEXT")?;
             Ok(())
@@ -981,6 +1007,133 @@ impl Storage {
                 out.push(item?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn list_essence_message_ids(&self, group_id: &str) -> Result<Vec<String>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT message_id FROM essence_messages WHERE group_id = ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![group_id], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn is_group_whole_banned(&self, group_id: &str) -> Result<bool, StorageError> {
+        let now_ms = Utc::now().timestamp_millis();
+        Ok(self
+            .get_moderation(group_id, "__all__")?
+            .map(|m| m.muted_until > now_ms)
+            .unwrap_or(false))
+    }
+
+    pub fn list_group_announcements(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<GroupAnnouncement>, StorageError> {
+        self.with_conn(|conn| query_group_announcements_inner(conn, group_id))
+    }
+
+    pub fn create_group_announcement(
+        &self,
+        ann: &GroupAnnouncement,
+    ) -> Result<(Vec<GroupAnnouncement>, Option<Conversation>), StorageError> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            if ann.pinned {
+                tx.execute(
+                    "UPDATE group_announcements SET pinned = 0 WHERE group_id = ?1",
+                    params![ann.group_id],
+                )?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO group_announcements
+                 (id, group_id, content, author_id, author_name, pinned, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    ann.id,
+                    ann.group_id,
+                    ann.content,
+                    ann.author_id,
+                    ann.author_name,
+                    ann.pinned as i32,
+                    ann.created_at,
+                    ann.updated_at,
+                ],
+            )?;
+            let conv = sync_conversation_announcement_summary(&tx, &ann.group_id)?;
+            let list = query_group_announcements_inner(&tx, &ann.group_id)?;
+            tx.commit()?;
+            Ok((list, conv))
+        })
+    }
+
+    pub fn update_group_announcement(
+        &self,
+        group_id: &str,
+        announcement_id: &str,
+        content: &str,
+    ) -> Result<(Vec<GroupAnnouncement>, Option<Conversation>), StorageError> {
+        let now = Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE group_announcements SET content = ?1, updated_at = ?2 WHERE group_id = ?3 AND id = ?4",
+                params![content, now, group_id, announcement_id],
+            )?;
+            let conv = sync_conversation_announcement_summary(&tx, group_id)?;
+            let list = query_group_announcements_inner(&tx, group_id)?;
+            tx.commit()?;
+            Ok((list, conv))
+        })
+    }
+
+    pub fn pin_group_announcement(
+        &self,
+        group_id: &str,
+        announcement_id: &str,
+        pinned: bool,
+    ) -> Result<(Vec<GroupAnnouncement>, Option<Conversation>), StorageError> {
+        let now = Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            if pinned {
+                tx.execute(
+                    "UPDATE group_announcements SET pinned = 0 WHERE group_id = ?1",
+                    params![group_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE group_announcements SET pinned = ?1, updated_at = ?2 WHERE group_id = ?3 AND id = ?4",
+                params![pinned as i32, now, group_id, announcement_id],
+            )?;
+            let conv = sync_conversation_announcement_summary(&tx, group_id)?;
+            let list = query_group_announcements_inner(&tx, group_id)?;
+            tx.commit()?;
+            Ok((list, conv))
+        })
+    }
+
+    pub fn delete_group_announcement(
+        &self,
+        group_id: &str,
+        announcement_id: &str,
+    ) -> Result<(Vec<GroupAnnouncement>, Option<Conversation>), StorageError> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM group_announcements WHERE group_id = ?1 AND id = ?2",
+                params![group_id, announcement_id],
+            )?;
+            let conv = sync_conversation_announcement_summary(&tx, group_id)?;
+            let list = query_group_announcements_inner(&tx, group_id)?;
+            tx.commit()?;
+            Ok((list, conv))
         })
     }
 
@@ -1957,6 +2110,65 @@ fn row_to_p2p_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupP2pMeta> {
         bootstrap_peers,
         latest_ticket: row.get(3)?,
     })
+}
+
+fn query_group_announcements_inner(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<GroupAnnouncement>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, group_id, content, author_id, author_name, pinned, created_at, updated_at
+         FROM group_announcements
+         WHERE group_id = ?1
+         ORDER BY pinned DESC, updated_at DESC, created_at DESC",
+    )?;
+    let rows = stmt.query_map(params![group_id], |row| {
+        Ok(GroupAnnouncement {
+            id: row.get(0)?,
+            group_id: row.get(1)?,
+            content: row.get(2)?,
+            author_id: row.get(3)?,
+            author_name: row.get(4)?,
+            pinned: row.get::<_, i32>(5)? != 0,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn sync_conversation_announcement_summary(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<Conversation>, StorageError> {
+    let summary: String = conn
+        .query_row(
+            "SELECT content FROM group_announcements
+             WHERE group_id = ?1
+             ORDER BY pinned DESC, updated_at DESC, created_at DESC
+             LIMIT 1",
+            params![group_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    conn.execute(
+        "UPDATE conversations SET announcement = ?1 WHERE id = ?2",
+        params![summary, group_id],
+    )?;
+    conn.query_row(
+        "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
+                unread_count, has_mention, last_message_preview, last_message_at, created_at
+         FROM conversations WHERE id = ?1",
+        params![group_id],
+        row_to_conversation,
+    )
+    .optional()
+    .map_err(StorageError::from)
 }
 
 fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotConfig> {
