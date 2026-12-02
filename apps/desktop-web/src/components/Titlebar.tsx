@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import appIcon from '../assets/app-icon.png';
 
 interface TitlebarProps {
   onCloseToTrayNotice?: () => void;
@@ -65,12 +66,12 @@ export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
       }}
     >
       <div data-tauri-drag-region className="flex items-center gap-2 pointer-events-none">
-        <div
-          className="w-4 h-4 rounded flex items-center justify-center text-[10px] font-bold text-white shadow-xs"
-          style={{ background: 'linear-gradient(135deg, #2563eb, #0099ff)' }}
-        >
-          V
-        </div>
+        <img
+          src={appIcon}
+          alt="VelaChat"
+          className="w-[18px] h-[18px] object-contain shrink-0"
+          draggable={false}
+        />
         <span className="text-xs font-medium" style={{ color: 'var(--v-text-sec)' }}>
           VelaChat
         </span>

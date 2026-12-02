@@ -35,6 +35,9 @@
     "longDescription": "VelaChat is a local-first desktop instant messenger supporting Iroh P2P direct/group messaging and OneBot v11 bot integration.",
     "copyright": "Copyright © 2026 VelaChat Contributors",
     "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
       "icons/icon.png",
       "icons/icon.ico"
     ],
