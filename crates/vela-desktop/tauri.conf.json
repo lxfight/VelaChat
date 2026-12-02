@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "identifier": "io.velachat.desktop",
   "build": {
+    "beforeBuildCommand": "pnpm --dir ../../apps/desktop-web build",
     "frontendDist": "../../apps/desktop-web/dist",
     "devUrl": "http://localhost:5173"
   },
@@ -26,10 +27,30 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "publisher": "VelaChat",
+    "category": "SocialNetworking",
+    "shortDescription": "VelaChat — P2P & OneBot v11 Desktop IM",
+    "longDescription": "VelaChat is a local-first desktop instant messenger supporting Iroh P2P direct/group messaging and OneBot v11 bot integration.",
+    "copyright": "Copyright © 2026 VelaChat Contributors",
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico"
+      },
+      "wix": {
+        "language": ["zh-CN", "en-US"]
+      }
+    }
   }
 }

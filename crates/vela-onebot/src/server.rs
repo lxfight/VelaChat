@@ -118,21 +118,17 @@ fn check_auth(
     let Some(expected) = expected else {
         return true;
     };
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = auth
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
+        && let Some(tok) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("Token "))
-        {
-            if tok.trim() == expected {
+            && tok.trim() == expected {
                 return true;
             }
-        }
-    }
-    if let Some(tok) = query.get("access_token") {
-        if tok.trim() == expected {
+    if let Some(tok) = query.get("access_token")
+        && tok.trim() == expected {
             return true;
         }
-    }
     false
 }
 
@@ -161,13 +157,11 @@ fn coerce_query_value(val: String) -> Value {
     if val == "false" {
         return Value::Bool(false);
     }
-    if (val.starts_with('[') && val.ends_with(']'))
-        || (val.starts_with('{') && val.ends_with('}'))
-    {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&val) {
+    if ((val.starts_with('[') && val.ends_with(']'))
+        || (val.starts_with('{') && val.ends_with('}')))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&val) {
             return parsed;
         }
-    }
     Value::String(val)
 }
 
@@ -177,13 +171,12 @@ fn decode_form_component(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }

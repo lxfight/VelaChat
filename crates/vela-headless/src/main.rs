@@ -116,12 +116,11 @@ async fn main() -> Result<()> {
         bot_ids.push(saved.id);
     }
 
-    if let Some(srv_cfg) = onebot_server {
-        if srv_cfg.enabled {
+    if let Some(srv_cfg) = onebot_server
+        && srv_cfg.enabled {
             let bound = core.configure_onebot_server(srv_cfg).await?;
             tracing::info!(addr = ?bound, "OneBot HTTP/Forward-WS server started");
         }
-    }
 
     for ticket in join_tickets {
         match core.join_group_by_ticket(&ticket).await {

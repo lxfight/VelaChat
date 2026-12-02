@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Download, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { useState } from 'react';
 import {
   type AppSettings,
   type BotConfig,
   type BotConnectionState,
   type BotProtocolMode,
+  type Contact,
   type Conversation,
   type ForwardNode,
   type GroupAnnouncement,
@@ -16,21 +16,25 @@ import {
 } from '../types';
 import {
   dispatchCommand,
+  exportContactTicket,
   exportIdentityBackup,
   importIdentityBackup,
-  pickSaveFilePath,
-  saveBlobToFile,
   testNotification,
 } from '../api';
 import { Avatar } from './Avatar';
 import { AvatarCropModal } from './AvatarCropModal';
 import { ForwardDetailModal } from './ForwardDetailModal';
 import { GroupAnnouncementsModal } from './GroupAnnouncementsModal';
+import { ContactModal } from './modals/ContactModal';
+import { LightboxModal } from './modals/LightboxModal';
+import { ModalShell } from './modals/ModalShell';
+import { playMessageChime } from '../utils/sound';
 import type { ConfirmDialogState } from './ConfirmModal';
 import type { LightboxImageItem } from './ChatView';
 
 export type ActiveModal =
   | { kind: 'profile' }
+  | { kind: 'contacts' }
   | { kind: 'edit-group' }
   | { kind: 'group-announcements' }
   | { kind: 'forward-detail'; nodes: ForwardNode[]; title?: string }
@@ -54,6 +58,8 @@ interface ModalsProps {
   currentMembers: GroupMember[];
   currentAnnouncements: GroupAnnouncement[];
   myGroupRole: MemberRole;
+  contacts: Contact[];
+  myContactTicket: string | null;
   bots: [BotConfig, BotConnectionState][];
   groupTickets: Record<string, string>;
   mediaBaseUrl: string;
@@ -62,256 +68,11 @@ interface ModalsProps {
   totalBlobBytes: number;
   onRefreshBlobBytes: () => Promise<void>;
   onAfterCreateGroupP2p: () => void;
+  onSelectConv: (convId: string) => void;
   onSwitchToBots: () => void;
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void;
   onConfirm: (cfg: ConfirmDialogState) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
-}
-
-function ModalShell({
-  title,
-  maxWidth = 450,
-  isExiting = false,
-  onClose,
-  children,
-}: {
-  title: string;
-  maxWidth?: number;
-  isExiting?: boolean;
-  onClose: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      className={`w-full rounded-2xl shadow-2xl overflow-hidden ${
-        isExiting ? 'v-modal-exit' : 'v-modal-enter'
-      }`}
-      style={{ maxWidth, background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div
-        className="px-5 py-3.5 flex items-center justify-between"
-        style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
-      >
-        <span className="text-sm font-semibold truncate">{title}</span>
-        <button
-          type="button"
-          onClick={onClose}
-          className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5 shrink-0"
-          style={{ color: 'var(--v-text-muted)' }}
-        >
-          <X size={15} />
-        </button>
-      </div>
-      <div className="p-5">{children}</div>
-    </div>
-  );
-}
-
-function LightboxView({
-  items,
-  initialIndex,
-  isExiting = false,
-  onClose,
-  onToast,
-}: {
-  items: LightboxImageItem[];
-  initialIndex: number;
-  isExiting?: boolean;
-  onClose: () => void;
-  onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
-}) {
-  const [idx, setIdx] = useState(Math.max(0, Math.min(items.length - 1, initialIndex)));
-  const [scale, setScale] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [dragging, setDragging] = useState(false);
-  const [dragOrigin, setDragOrigin] = useState({ px: 0, py: 0, ox: 0, oy: 0 });
-
-  const item = items[idx] || items[0];
-
-  const resetView = () => {
-    setScale(1);
-    setPan({ x: 0, y: 0 });
-  };
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft' && items.length > 1) {
-        setIdx((i) => (i - 1 + items.length) % items.length);
-        resetView();
-      } else if (e.key === 'ArrowRight' && items.length > 1) {
-        setIdx((i) => (i + 1) % items.length);
-        resetView();
-      } else if (e.key === '+' || e.key === '=') {
-        setScale((s) => Math.min(4, Number((s + 0.25).toFixed(2))));
-      } else if (e.key === '-') {
-        setScale((s) => Math.max(0.5, Number((s - 0.25).toFixed(2))));
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [items.length]);
-
-  const handleSaveAs = async () => {
-    if (!item) return;
-    if (item.blobHash) {
-      try {
-        const dest = await pickSaveFilePath(item.title.includes('.') ? item.title : `${item.title}.png`);
-        if (!dest) return;
-        await saveBlobToFile(item.blobHash, dest);
-        onToast(`图片已保存到 ${dest}`, 'success');
-      } catch (err) {
-        onToast(`保存图片失败: ${String(err)}`, 'error');
-      }
-    } else {
-      window.open(item.url, '_blank');
-    }
-  };
-
-  if (!item) return null;
-
-  return (
-    <div
-      className={`w-[92%] max-w-[900px] h-[84vh] max-h-[700px] rounded-2xl shadow-2xl overflow-hidden flex flex-col ${
-        isExiting ? 'v-modal-exit' : 'v-modal-enter'
-      }`}
-      style={{ background: 'var(--v-modal-bg)', border: '1px solid var(--v-border)' }}
-      onClick={(e) => e.stopPropagation()}
-    >
-      {/* Top Toolbar */}
-      <div
-        className="px-4 py-2.5 shrink-0 flex items-center justify-between gap-3 text-xs"
-        style={{ borderBottom: '1px solid var(--v-border-subtle)' }}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="font-semibold truncate">{item.title}</span>
-          {items.length > 1 && (
-            <span className="text-[11px] shrink-0" style={{ color: 'var(--v-text-muted)' }}>
-              ({idx + 1} / {items.length})
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setScale((s) => Math.max(0.5, Number((s - 0.25).toFixed(2))))}
-            title="缩小"
-            className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
-            style={{ color: 'var(--v-text-sec)' }}
-          >
-            <ZoomOut size={15} />
-          </button>
-          <span className="w-11 text-center font-mono text-[11px]" style={{ color: 'var(--v-text-sec)' }}>
-            {Math.round(scale * 100)}%
-          </span>
-          <button
-            type="button"
-            onClick={() => setScale((s) => Math.min(4, Number((s + 0.25).toFixed(2))))}
-            title="放大"
-            className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
-            style={{ color: 'var(--v-text-sec)' }}
-          >
-            <ZoomIn size={15} />
-          </button>
-          <button
-            type="button"
-            onClick={resetView}
-            title="重置缩放"
-            className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5"
-            style={{ color: 'var(--v-text-sec)' }}
-          >
-            <RotateCcw size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSaveAs()}
-            className="px-2.5 py-1 rounded-lg flex items-center gap-1 cursor-pointer hover:opacity-85"
-            style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-          >
-            <Download size={13} /> 另存为
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer hover:bg-black/5 ml-1"
-            style={{ color: 'var(--v-text-muted)' }}
-          >
-            <X size={15} />
-          </button>
-        </div>
-      </div>
-
-      {/* Viewport */}
-      <div
-        className="relative flex-1 min-h-0 overflow-hidden flex items-center justify-center select-none"
-        style={{
-          background: 'var(--v-canvas)',
-          cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'default',
-        }}
-        onWheel={(e) => {
-          e.preventDefault();
-          const delta = e.deltaY < 0 ? 0.2 : -0.2;
-          setScale((s) => {
-            const next = Math.max(0.5, Math.min(4, Number((s + delta).toFixed(2))));
-            if (next <= 1) setPan({ x: 0, y: 0 });
-            return next;
-          });
-        }}
-        onMouseDown={(e) => {
-          if (scale <= 1) return;
-          setDragging(true);
-          setDragOrigin({ px: e.clientX, py: e.clientY, ox: pan.x, oy: pan.y });
-        }}
-        onMouseMove={(e) => {
-          if (!dragging) return;
-          setPan({ x: dragOrigin.ox + (e.clientX - dragOrigin.px), y: dragOrigin.oy + (e.clientY - dragOrigin.py) });
-        }}
-        onMouseUp={() => setDragging(false)}
-        onMouseLeave={() => setDragging(false)}
-      >
-        <img
-          src={item.url}
-          alt={item.title}
-          draggable={false}
-          className={`max-w-full max-h-full object-contain ${
-            dragging ? 'transition-none' : 'transition-transform duration-150 ease-out'
-          }`}
-          style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
-          }}
-        />
-
-        {items.length > 1 && (
-          <>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIdx((i) => (i - 1 + items.length) % items.length);
-                resetView();
-              }}
-              className="absolute left-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center text-white cursor-pointer hover:opacity-90"
-              style={{ background: 'rgba(15, 23, 42, 0.55)' }}
-            >
-              <ChevronLeft size={18} />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIdx((i) => (i + 1) % items.length);
-                resetView();
-              }}
-              className="absolute right-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center text-white cursor-pointer hover:opacity-90"
-              style={{ background: 'rgba(15, 23, 42, 0.55)' }}
-            >
-              <ChevronRight size={18} />
-            </button>
-          </>
-        )}
-      </div>
-    </div>
-  );
 }
 
 export function Modals({
@@ -326,6 +87,8 @@ export function Modals({
   currentMembers,
   currentAnnouncements,
   myGroupRole,
+  contacts,
+  myContactTicket,
   bots,
   groupTickets,
   mediaBaseUrl,
@@ -334,6 +97,7 @@ export function Modals({
   totalBlobBytes,
   onRefreshBlobBytes,
   onAfterCreateGroupP2p,
+  onSelectConv,
   onSwitchToBots,
   onOpenLightbox,
   onConfirm,
@@ -379,7 +143,7 @@ export function Modals({
 
   if (modal.kind === 'lightbox') {
     return (
-      <LightboxView
+      <LightboxModal
         items={modal.items}
         initialIndex={modal.index}
         isExiting={isExiting}
@@ -413,6 +177,21 @@ export function Modals({
         isExiting={isExiting}
         onClose={onClose}
         onOpenLightbox={onOpenLightbox}
+        onToast={onToast}
+      />
+    );
+  }
+
+  if (modal.kind === 'contacts') {
+    return (
+      <ContactModal
+        contacts={contacts}
+        myContactTicket={myContactTicket}
+        mediaBaseUrl={mediaBaseUrl}
+        isExiting={isExiting}
+        onClose={onClose}
+        onSelectConv={onSelectConv}
+        onConfirm={onConfirm}
         onToast={onToast}
       />
     );
@@ -490,21 +269,43 @@ export function Modals({
             </div>
 
             <div
-              className="p-2.5 rounded-lg flex items-center justify-between"
+              className="p-2.5 rounded-lg flex items-center justify-between gap-2"
               style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-muted)' }}
             >
               <span className="font-mono">数字 ID: {profile.numeric_id}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(String(profile.numeric_id));
-                  onToast('已复制数字 ID', 'success');
-                }}
-                className="cursor-pointer hover:underline"
-                style={{ color: 'var(--v-accent-text)' }}
-              >
-                复制
-              </button>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(String(profile.numeric_id));
+                    onToast('已复制数字 ID', 'success');
+                  }}
+                  className="text-[11px] cursor-pointer hover:underline"
+                  style={{ color: 'var(--v-accent-text)' }}
+                >
+                  复制 ID
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const code = await exportContactTicket().catch(() => myContactTicket || '');
+                      if (!code) {
+                        onToast('当前为本地模式，暂无法生成 P2P 好友码', 'error');
+                        return;
+                      }
+                      await navigator.clipboard.writeText(code);
+                      onToast('已复制我的 P2P 好友码', 'success');
+                    } catch (err) {
+                      onToast(`复制好友码失败: ${String(err)}`, 'error');
+                    }
+                  }}
+                  className="text-[11px] font-medium cursor-pointer hover:underline"
+                  style={{ color: 'var(--v-accent-text)' }}
+                >
+                  复制我的好友码
+                </button>
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-1">
@@ -1173,6 +974,33 @@ export function Modals({
 
                 <div className="p-3 rounded-xl flex items-center justify-between" style={{ background: 'var(--v-input-bg)' }}>
                   <div>
+                    <div className="font-medium">新消息提示音</div>
+                    <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                      后台或非当前会话收到消息时播放轻柔气泡音（静音群与忙碌模式自动免打扰）
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => playMessageChime(true)}
+                      className="px-2.5 py-1 rounded-lg text-[11px] cursor-pointer"
+                      style={{ background: 'var(--v-surface)', color: 'var(--v-text-sec)' }}
+                    >
+                      试听
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => saveSettings({ sound_enabled: !settings.sound_enabled })}
+                      className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer"
+                      style={{ background: settings.sound_enabled ? 'var(--v-accent)' : '#71717a' }}
+                    >
+                      {settings.sound_enabled ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl flex items-center justify-between" style={{ background: 'var(--v-input-bg)' }}>
+                  <div>
                     <div className="font-medium">关闭窗口行为</div>
                     <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
                       后台驻留系统托盘保持 P2P 与 Bot 在线
@@ -1181,11 +1009,49 @@ export function Modals({
                   <button
                     type="button"
                     onClick={() => saveSettings({ close_to_tray: !settings.close_to_tray })}
-                    className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer"
+                    className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer shrink-0"
                     style={{ background: settings.close_to_tray ? 'var(--v-accent)' : '#71717a' }}
                   >
                     {settings.close_to_tray ? '最小化托盘' : '直接退出'}
                   </button>
+                </div>
+
+                <div className="p-3 rounded-xl space-y-2.5" style={{ background: 'var(--v-input-bg)' }}>
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="font-medium">开机自动启动</div>
+                      <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                        登录系统后自动启动 VelaChat（当前用户免管理员权限）
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => saveSettings({ auto_launch: !settings.auto_launch })}
+                      className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer shrink-0"
+                      style={{ background: settings.auto_launch ? 'var(--v-accent)' : '#71717a' }}
+                    >
+                      {settings.auto_launch ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
+                  <div
+                    className="pt-2 flex items-center justify-between"
+                    style={{ borderTop: '1px solid var(--v-border-subtle)' }}
+                  >
+                    <div>
+                      <div className="font-medium">启动时静默最小化到托盘</div>
+                      <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                        启动时不弹出主窗口，直接常驻系统托盘后台运行
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => saveSettings({ start_minimized: !settings.start_minimized })}
+                      className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer shrink-0"
+                      style={{ background: settings.start_minimized ? 'var(--v-accent)' : '#71717a' }}
+                    >
+                      {settings.start_minimized ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
                 </div>
               </>
             )}

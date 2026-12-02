@@ -151,11 +151,10 @@ async fn blackbox_phase3_http_ws_governance_search_and_ops() {
 
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(UiEvent::ConversationUpdated(c)) = events_b.recv().await {
-                if c.id == group.id && c.announcement.contains("Phase 3") {
+            if let Ok(UiEvent::ConversationUpdated(c)) = events_b.recv().await
+                && c.id == group.id && c.announcement.contains("Phase 3") {
                     break;
                 }
-            }
         }
     })
     .await
@@ -166,11 +165,10 @@ async fn blackbox_phase3_http_ws_governance_search_and_ops() {
     node_a.toggle_reaction(&group.id, &first_msg_id, "🔥").await.unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(UiEvent::ReactionUpdated { message_id, reactions, .. }) = events_b.recv().await {
-                if message_id == first_msg_id && reactions.iter().any(|r| r.emoji == "🔥") {
+            if let Ok(UiEvent::ReactionUpdated { message_id, reactions, .. }) = events_b.recv().await
+                && message_id == first_msg_id && reactions.iter().any(|r| r.emoji == "🔥") {
                     break;
                 }
-            }
         }
     })
     .await

@@ -161,8 +161,8 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
     let mut connected_b = false;
     timeout(Duration::from_secs(5), async {
         while !(connected_a && connected_b) {
-            if let Ok(UiEvent::BotStatusChanged { bot_id, state }) = events.recv().await {
-                if matches!(state, BotConnectionState::Connected) {
+            if let Ok(UiEvent::BotStatusChanged { bot_id, state }) = events.recv().await
+                && matches!(state, BotConnectionState::Connected) {
                     if bot_id == bot_a.id {
                         connected_a = true;
                     }
@@ -170,7 +170,6 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
                         connected_b = true;
                     }
                 }
-            }
         }
     })
     .await
@@ -294,12 +293,24 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
         .unwrap();
     assert_eq!(cleared_dm.avatar_blob, None);
 
+    // Verify legacy 5-field AppSettings JSON cleanly migrates defaults for M1 fields
+    let legacy_parsed: AppSettings = serde_json::from_str(
+        r#"{"theme_mode":"light","notifications_enabled":true,"close_to_tray":true,"custom_relay_url":"","max_blob_cache_mb":1024}"#,
+    )
+    .unwrap();
+    assert!(!legacy_parsed.auto_launch);
+    assert!(!legacy_parsed.start_minimized);
+    assert!(legacy_parsed.sound_enabled);
+
     let settings = AppSettings {
         theme_mode: "dark".into(),
         notifications_enabled: false,
         close_to_tray: false,
         custom_relay_url: "https://relay.example.com".into(),
         max_blob_cache_mb: 512,
+        auto_launch: true,
+        start_minimized: true,
+        sound_enabled: false,
     };
     core.save_settings(settings.clone()).unwrap();
     core.shutdown().await;

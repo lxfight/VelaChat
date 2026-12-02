@@ -209,6 +209,39 @@ pub struct GroupAnnouncement {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    pub peer_id: String,
+    pub numeric_id: i64,
+    pub conversation_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub avatar_blob: Option<String>,
+    pub peer_addr: String,
+    #[serde(default)]
+    pub remark: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSyncGovernance {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub avatar_blob: Option<String>,
+    #[serde(default)]
+    pub announcements: Vec<GroupAnnouncement>,
+    #[serde(default)]
+    pub essence_message_ids: Vec<String>,
+    #[serde(default)]
+    pub whole_banned: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupModerationState {
     pub group_id: String,
@@ -224,6 +257,10 @@ pub struct IdentityBackup {
     pub nickname: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme_mode: String,
@@ -231,6 +268,12 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub custom_relay_url: String,
     pub max_blob_cache_mb: u64,
+    #[serde(default)]
+    pub auto_launch: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -241,6 +284,9 @@ impl Default for AppSettings {
             close_to_tray: true,
             custom_relay_url: String::new(),
             max_blob_cache_mb: 1024,
+            auto_launch: false,
+            start_minimized: false,
+            sound_enabled: true,
         }
     }
 }
@@ -396,4 +442,6 @@ pub struct ChatMessage {
     pub origin_bot_id: Option<String>,
     pub timestamp: i64,
     pub signature: Option<String>,
+    #[serde(default)]
+    pub edited_at: Option<i64>,
 }

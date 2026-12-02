@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use vela_protocol::{
-    ChatMessage, GroupMember, LocalKeypair, SyncRequest, SyncResponseHeader, WireEnvelope,
+    ConversationKind, GroupSyncGovernance, LocalKeypair, SyncRequest, SyncResponseHeader,
+    WireEnvelope,
 };
 use vela_storage::{DEFAULT_MAX_BLOB_BYTES, Storage};
 
-use crate::{ImTransport, InboundPacket, TransportError};
+use crate::{HistorySyncResult, ImTransport, InboundPacket, TransportError};
 
 pub const VELA_SYNC_ALPN: &[u8] = b"velachat/sync/1";
 const MAX_RPC_HEADER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB for history sync headers
@@ -116,7 +117,33 @@ async fn handle_sync_stream(
             let members = storage
                 .list_group_members(&group_id)
                 .map_err(|e| e.to_string())?;
-            let header = SyncResponseHeader::History { messages, members };
+            let governance = match storage.get_conversation(&group_id).ok().flatten() {
+                Some(conv) if conv.kind == ConversationKind::Group => {
+                    let announcements = storage
+                        .list_group_announcements(&group_id)
+                        .unwrap_or_default();
+                    let essence_message_ids = storage
+                        .list_essence_message_ids(&group_id)
+                        .unwrap_or_default();
+                    let whole_banned = storage
+                        .is_group_whole_banned(&group_id)
+                        .unwrap_or(false);
+                    Some(GroupSyncGovernance {
+                        title: Some(conv.title),
+                        description: Some(conv.description),
+                        avatar_blob: conv.avatar_blob,
+                        announcements,
+                        essence_message_ids,
+                        whole_banned,
+                    })
+                }
+                _ => None,
+            };
+            let header = SyncResponseHeader::History {
+                messages,
+                members,
+                governance,
+            };
             write_length_prefixed(send, &header).await?;
             send.finish().map_err(|e| e.to_string())?;
         }
@@ -251,11 +278,10 @@ impl ImTransport for IrohTransport {
         let my_id = self.endpoint.id();
         let mut peer_ids: Vec<EndpointId> = Vec::new();
         for addr_json in &bootstrap_peer_addrs {
-            if let Ok(addr) = self.register_peer_addr(addr_json) {
-                if addr.id != my_id && !peer_ids.contains(&addr.id) {
+            if let Ok(addr) = self.register_peer_addr(addr_json)
+                && addr.id != my_id && !peer_ids.contains(&addr.id) {
                     peer_ids.push(addr.id);
                 }
-            }
         }
 
         let mut guard = self.groups.lock().await;
@@ -396,7 +422,7 @@ impl ImTransport for IrohTransport {
         group_id: &str,
         since_timestamp: i64,
         limit: usize,
-    ) -> Result<Option<(Vec<ChatMessage>, Vec<GroupMember>)>, TransportError> {
+    ) -> Result<Option<HistorySyncResult>, TransportError> {
         let addr = self.register_peer_addr(peer_addr_json)?;
         if addr.id == self.endpoint.id() {
             return Ok(None);
@@ -432,7 +458,15 @@ impl ImTransport for IrohTransport {
         let header: SyncResponseHeader =
             serde_json::from_slice(&header_bytes).map_err(|e| TransportError::Io(e.to_string()))?;
         match header {
-            SyncResponseHeader::History { messages, members } => Ok(Some((messages, members))),
+            SyncResponseHeader::History {
+                messages,
+                members,
+                governance,
+            } => Ok(Some(HistorySyncResult {
+                messages,
+                members,
+                governance,
+            })),
             _ => Ok(None),
         }
     }

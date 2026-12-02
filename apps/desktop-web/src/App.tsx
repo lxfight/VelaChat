@@ -5,6 +5,7 @@ import {
   type BotConfig,
   type BotConnectionState,
   type ChatMessage,
+  type Contact,
   type Conversation,
   type ForwardNode,
   type GroupAnnouncement,
@@ -20,11 +21,13 @@ import {
   listMessages,
   listMessagesBefore,
   subscribeCoreEvents,
+  subscribeFocusConversation,
   subscribeTrayActions,
   syncWindowTheme,
   totalBlobBytes,
 } from './api';
 import { EntityRegistry } from './entities';
+import { playMessageChime } from './utils/sound';
 import { Titlebar } from './components/Titlebar';
 import { Avatar } from './components/Avatar';
 import { ChatView, type LightboxImageItem } from './components/ChatView';
@@ -48,8 +51,16 @@ export default function App() {
     close_to_tray: true,
     custom_relay_url: '',
     max_blob_cache_mb: 1024,
+    auto_launch: false,
+    start_minimized: false,
+    sound_enabled: true,
   });
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [myContactTicket, setMyContactTicket] = useState<string | null>(null);
+  const [typingByConv, setTypingByConv] = useState<
+    Record<string, Record<string, { name: string; expiresAt: number }>>
+  >({});
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [bots, setBots] = useState<[BotConfig, BotConnectionState][]>([]);
@@ -91,6 +102,16 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const messagesByConvRef = useRef(messagesByConv);
   messagesByConvRef.current = messagesByConv;
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
+  const selectedConvIdRef = useRef(selectedConvId);
+  selectedConvIdRef.current = selectedConvId;
+  const activeNavRef = useRef(activeNav);
+  activeNavRef.current = activeNav;
 
   const showToast = useCallback((msg: string, type: ToastType = 'info') => {
     setToast({ msg, type });
@@ -154,6 +175,30 @@ export default function App() {
       unlisten?.();
     };
   }, [refreshBlobBytes]);
+
+  // Listen to clickable OS notification activations -> switch to target conversation
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeFocusConversation((convId) => {
+      if (cancelled || !convId) return;
+      setActiveNav('chat');
+      setActiveModal(null);
+      setShowHistory(false);
+      setSelectedConvId(convId);
+      void dispatchCommand({ MarkConversationRead: { conversation_id: convId } });
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+,, Ctrl+1, Ctrl+2, Esc)
   useEffect(() => {
@@ -268,6 +313,26 @@ export default function App() {
             if (cur.some((m) => m.id === msg.id)) return prev;
             return { ...prev, [msg.conversation_id]: [...cur, msg] };
           });
+          // Soft chime for incoming messages (respects sound_enabled, muted conv, Busy DND, active view)
+          const me = profileRef.current;
+          const curSettings = settingsRef.current;
+          const conv = conversationsRef.current.find((c) => c.id === msg.conversation_id);
+          const isViewingThisConv =
+            document.hasFocus() &&
+            !document.hidden &&
+            activeNavRef.current === 'chat' &&
+            selectedConvIdRef.current === msg.conversation_id;
+          if (
+            curSettings.sound_enabled &&
+            me &&
+            msg.sender_id !== me.id &&
+            me.presence !== 'busy' &&
+            msg.status !== 'streaming' &&
+            !conv?.muted &&
+            !isViewingThisConv
+          ) {
+            playMessageChime();
+          }
         } else if ('MessageUpdated' in ev) {
           const msg = ev.MessageUpdated as ChatMessage;
           setMessagesByConv((prev) => {
@@ -339,6 +404,33 @@ export default function App() {
         } else if ('ProtocolLog' in ev) {
           const entry = ev.ProtocolLog as ProtocolLogEntry;
           setProtocolLogs((prev) => [entry, ...prev].slice(0, 400));
+        } else if ('ContactUpdated' in ev) {
+          const contact = ev.ContactUpdated as Contact;
+          setContacts((prev) => {
+            const exists = prev.some((c) => c.peer_id === contact.peer_id);
+            return exists
+              ? prev.map((c) => (c.peer_id === contact.peer_id ? contact : c))
+              : [contact, ...prev];
+          });
+        } else if ('ContactDeleted' in ev) {
+          const p = ev.ContactDeleted as { peer_id: string };
+          setContacts((prev) => prev.filter((c) => c.peer_id !== p.peer_id));
+        } else if ('TypingUpdated' in ev) {
+          const p = ev.TypingUpdated as {
+            conversation_id: string;
+            user_id: string;
+            user_name: string;
+            is_typing: boolean;
+          };
+          setTypingByConv((prev) => {
+            const cur = { ...(prev[p.conversation_id] || {}) };
+            if (p.is_typing) {
+              cur[p.user_id] = { name: p.user_name, expiresAt: Date.now() + 4500 };
+            } else {
+              delete cur[p.user_id];
+            }
+            return { ...prev, [p.conversation_id]: cur };
+          });
         } else if ('PokeReceived' in ev) {
           const p = ev.PokeReceived as { sender_name: string; target_name: string };
           showToast(`${p.sender_name} 拍了拍 ${p.target_name}`, 'info');
@@ -359,6 +451,8 @@ export default function App() {
       setProfile(snap.profile);
       setSettings(snap.settings);
       setConversations(snap.conversations);
+      setContacts(snap.contacts || []);
+      setMyContactTicket(snap.my_contact_ticket || null);
       setSelectedConvId(snap.conversations[0]?.id || null);
       setBots(snap.bots);
       setSelectedBotId(snap.bots[0]?.[0].id || null);
@@ -380,6 +474,41 @@ export default function App() {
       unlisten?.();
     };
   }, [showToast]);
+
+  // Auto-expire remote typing indicators every second when active
+  const hasAnyTyping = useMemo(
+    () => Object.values(typingByConv).some((m) => Object.keys(m).length > 0),
+    [typingByConv]
+  );
+  useEffect(() => {
+    if (!hasAnyTyping) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setTypingByConv((prev) => {
+        let changed = false;
+        const next: Record<string, Record<string, { name: string; expiresAt: number }>> = {};
+        for (const [cid, map] of Object.entries(prev)) {
+          const kept: Record<string, { name: string; expiresAt: number }> = {};
+          for (const [uid, info] of Object.entries(map)) {
+            if (info.expiresAt > now) kept[uid] = info;
+            else changed = true;
+          }
+          if (Object.keys(kept).length > 0) next[cid] = kept;
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasAnyTyping]);
+
+  const typingNamesByConv = useMemo(() => {
+    const out: Record<string, string[]> = {};
+    for (const [cid, map] of Object.entries(typingByConv)) {
+      const names = Object.values(map).map((v) => v.name);
+      if (names.length > 0) out[cid] = names;
+    }
+    return out;
+  }, [typingByConv]);
 
   // Unified Single-Source-of-Truth EntityRegistry
   const entities = useMemo(
@@ -604,6 +733,7 @@ export default function App() {
             announcementsByGroup={announcementsByGroup}
             essencesByGroup={essencesByGroup}
             wholeBanByGroup={wholeBanByGroup}
+            typingNamesByConv={typingNamesByConv}
             reactionsByMsg={reactionsByMsg}
             mediaBaseUrl={mediaBaseUrl}
             highlightMsgId={highlightMsgId}
@@ -715,6 +845,8 @@ export default function App() {
             currentMembers={currentConv ? membersByGroup[currentConv.id] || [] : []}
             currentAnnouncements={currentConv ? announcementsByGroup[currentConv.id] || [] : []}
             myGroupRole={currentMyGroupRole}
+            contacts={contacts}
+            myContactTicket={myContactTicket}
             bots={bots}
             groupTickets={groupTickets}
             mediaBaseUrl={mediaBaseUrl}
@@ -725,6 +857,7 @@ export default function App() {
             onAfterCreateGroupP2p={() => {
               pendingP2pUpgradeRef.current = true;
             }}
+            onSelectConv={handleSelectConv}
             onSwitchToBots={() => setActiveNav('bots')}
             onOpenLightbox={handleOpenLightbox}
             onConfirm={setConfirmState}

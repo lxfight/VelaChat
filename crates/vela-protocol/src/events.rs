@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bot::{BotConfig, BotConnectionState, OneBotServerConfig, ProtocolLogEntry};
 use crate::model::{
-    AppSettings, ChatMessage, Conversation, GroupAnnouncement, GroupMember, MemberRole,
+    AppSettings, ChatMessage, Contact, Conversation, GroupAnnouncement, GroupMember, MemberRole,
     MessageReaction, MessageSegment, MessageStatus, UserPresence, UserProfile,
 };
 
@@ -65,6 +65,23 @@ pub enum AppCommand {
     SendMessage {
         conversation_id: String,
         segments: Vec<MessageSegment>,
+    },
+    EditMessage {
+        conversation_id: String,
+        message_id: String,
+        segments: Vec<MessageSegment>,
+    },
+    RetryMessage {
+        conversation_id: String,
+        message_id: String,
+    },
+    ForwardMessages {
+        source_conv_id: String,
+        target_conv_id: String,
+        message_ids: Vec<String>,
+        merged: bool,
+        #[serde(default)]
+        comment: Option<String>,
     },
     RecallMessage {
         conversation_id: String,
@@ -139,6 +156,23 @@ pub enum AppCommand {
         conversation_id: String,
         target_id: String,
     },
+    SendTyping {
+        conversation_id: String,
+        is_typing: bool,
+    },
+    AddContactByTicket {
+        ticket: String,
+    },
+    OpenContactChat {
+        peer_id: String,
+    },
+    UpdateContactRemark {
+        peer_id: String,
+        remark: String,
+    },
+    DeleteContact {
+        peer_id: String,
+    },
     ApplyGovernance {
         group_id: String,
         action: GovernanceAction,
@@ -186,6 +220,16 @@ pub enum UiEvent {
         sender_name: String,
         target_name: String,
     },
+    TypingUpdated {
+        conversation_id: String,
+        user_id: String,
+        user_name: String,
+        is_typing: bool,
+    },
+    ContactUpdated(Contact),
+    ContactDeleted {
+        peer_id: String,
+    },
     GroupMembersUpdated {
         group_id: String,
         members: Vec<GroupMember>,
@@ -232,6 +276,12 @@ pub enum UiEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireEnvelope {
     Message(ChatMessage),
+    MessageEdit {
+        conversation_id: String,
+        message_id: String,
+        segments: Vec<MessageSegment>,
+        edited_at: i64,
+    },
     Recall {
         conversation_id: String,
         message_id: String,
@@ -265,6 +315,13 @@ pub enum WireEnvelope {
         target_id: String,
         target_numeric_id: i64,
         target_name: String,
+        timestamp: i64,
+    },
+    Typing {
+        conversation_id: String,
+        user_id: String,
+        user_name: String,
+        is_typing: bool,
         timestamp: i64,
     },
 }

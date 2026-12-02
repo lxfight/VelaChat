@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, CheckCheck, ChevronRight, Clock, Download, ExternalLink, AlertCircle, Star } from 'lucide-react';
+import { Check, CheckCheck, ChevronRight, Clock, Download, ExternalLink, AlertCircle, RotateCw, Star } from 'lucide-react';
 import {
   type ChatMessage,
   type ForwardNode,
@@ -24,6 +24,8 @@ interface MessageBubbleProps {
   isDark: boolean;
   isHighlighted: boolean;
   isEssence?: boolean;
+  multiSelectMode?: boolean;
+  isSelected?: boolean;
   animateEnter?: boolean;
   canInspectSender: boolean;
   currentUserId: string;
@@ -34,6 +36,8 @@ interface MessageBubbleProps {
   conversationImages: LightboxImageItem[];
   onInspectSender: (actor: ResolvedActor, anchorY?: number) => void;
   onReply: (msg: ChatMessage) => void;
+  onRetry?: (msg: ChatMessage) => void;
+  onToggleSelect?: (msgId: string) => void;
   onToggleReaction: (msgId: string, emoji: string) => void;
   onOpenContextMenu: (msg: ChatMessage, x: number, y: number) => void;
   onJumpToMessage: (msgId: string) => void;
@@ -74,6 +78,8 @@ export function MessageBubble({
   isDark,
   isHighlighted,
   isEssence = false,
+  multiSelectMode = false,
+  isSelected = false,
   animateEnter = false,
   canInspectSender,
   currentUserId,
@@ -84,6 +90,8 @@ export function MessageBubble({
   conversationImages,
   onInspectSender,
   onReply,
+  onRetry,
+  onToggleSelect,
   onToggleReaction,
   onOpenContextMenu,
   onJumpToMessage,
@@ -177,14 +185,67 @@ export function MessageBubble({
 
   const timeLabel = formatTimeHM(m.timestamp);
   const mdOnAccent = isMe && isDark;
+  const selectable = multiSelectMode && !isRecalled && !isStreaming;
 
   return (
     <div
       id={`chat-msg-${m.id}`}
+      onClick={
+        selectable
+          ? () => {
+              onToggleSelect?.(m.id);
+            }
+          : undefined
+      }
       className={`msg-row w-full min-w-0 flex items-end gap-2 ${isMe ? 'justify-end' : 'justify-start'} ${
         isFirstInGroup ? 'mt-2.5' : 'mt-[3px]'
-      } ${isHighlighted ? 'msg-jump-flash' : ''}`}
+      } ${isHighlighted ? 'msg-jump-flash' : ''} ${
+        selectable ? 'cursor-pointer rounded-xl px-1.5 py-0.5 transition-colors' : ''
+      }`}
+      style={
+        selectable && isSelected
+          ? { background: isDark ? 'rgba(43, 138, 255, 0.14)' : 'rgba(29, 155, 240, 0.10)' }
+          : undefined
+      }
     >
+      {/* Multi-Select Circular Spring Checkbox */}
+      {multiSelectMode && (
+        <div
+          className={`w-6 shrink-0 self-center flex items-center justify-center ${
+            isMe ? 'order-first mr-auto' : ''
+          }`}
+        >
+          {selectable && (
+            <span
+              className="v-rxn-pill w-[18px] h-[18px] rounded-full flex items-center justify-center transition-colors border"
+              style={{
+                background: isSelected ? 'var(--v-accent)' : 'var(--v-surface)',
+                borderColor: isSelected ? 'var(--v-accent)' : 'var(--v-border)',
+                color: '#ffffff',
+              }}
+            >
+              {isSelected && <Check size={11} strokeWidth={3} />}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Retry Failed Message Pill (Left of Self Failed Bubble) */}
+      {isMe && m.status === 'failed' && !multiSelectMode && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onRetry?.(m);
+          }}
+          title="发送失败 · 点击重新发送"
+          className="v-pressable self-center inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-medium text-red-500 cursor-pointer hover:opacity-85 shrink-0"
+          style={{ background: 'rgba(239, 68, 68, 0.12)' }}
+        >
+          <RotateCw size={11} />
+          <span>重发</span>
+        </button>
+      )}
       {/* Telegram Group Peer Avatar: Bottom-aligned on the LAST message in a consecutive group; Self has NO avatar */}
       {!isMe && isGroup && (
         <div className="w-[34px] shrink-0 flex items-end justify-center">
@@ -443,6 +504,7 @@ export function MessageBubble({
                           <Star size={9} fill="currentColor" /> 精华
                         </span>
                       )}
+                      {m.edited_at && <span className="text-[10px] opacity-80">已编辑</span>}
                       <span>{timeLabel}</span>
                       {isMe && <StatusGlyph status={m.status} color={metaColor} />}
                     </span>
@@ -729,6 +791,9 @@ export function MessageBubble({
                           <span className="text-[10px] mr-0.5" style={{ color: 'var(--v-accent-text)' }}>
                             流式生成中
                           </span>
+                        )}
+                        {m.edited_at && !isStreaming && (
+                          <span className="text-[10px] opacity-80">已编辑</span>
                         )}
                         <span>{timeLabel}</span>
                         {isMe && !isStreaming && <StatusGlyph status={m.status} color={metaColor} />}

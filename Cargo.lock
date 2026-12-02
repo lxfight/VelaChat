@@ -6426,6 +6426,7 @@ name = "vela-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "dirs 6.0.0",
@@ -6459,6 +6460,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tauri-winrt-notification",
  "tokio",
  "tracing",
  "tracing-subscriber",

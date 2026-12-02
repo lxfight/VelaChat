@@ -65,6 +65,19 @@ export interface GroupAnnouncement {
   updated_at: number;
 }
 
+export interface Contact {
+  peer_id: string;
+  numeric_id: number;
+  conversation_id: string;
+  nickname: string;
+  bio: string;
+  avatar_blob: string | null;
+  peer_addr: string;
+  remark: string;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface BotConfig {
   id: string;
   numeric_id: number;
@@ -114,6 +127,7 @@ export interface ChatMessage {
   origin_bot_id: string | null;
   timestamp: number;
   signature: string | null;
+  edited_at?: number | null;
 }
 
 export interface MessageReaction {
@@ -136,12 +150,17 @@ export interface AppSettings {
   close_to_tray: boolean;
   custom_relay_url: string;
   max_blob_cache_mb: number;
+  auto_launch: boolean;
+  start_minimized: boolean;
+  sound_enabled: boolean;
 }
 
 export interface InitialSnapshotDto {
   profile: UserProfile;
   settings: AppSettings;
   conversations: Conversation[];
+  contacts: Contact[];
+  my_contact_ticket: string | null;
   bots: [BotConfig, BotConnectionState][];
   messages_by_conv: Record<string, ChatMessage[]>;
   members_by_group: Record<string, GroupMember[]>;
@@ -156,12 +175,15 @@ export interface InitialSnapshotDto {
   total_blob_bytes: number;
 }
 
+export type MediaKind = 'image' | 'video' | 'audio' | 'file';
+
 export interface BlobUploadDto {
   blob_hash: string;
   filename: string;
   mime: string | null;
   size: number;
   is_image: boolean;
+  media_kind?: MediaKind;
 }
 
 export function plainPreview(segments: MessageSegment[]): string {

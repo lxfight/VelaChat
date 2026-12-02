@@ -684,7 +684,7 @@ fn convert_common_segment(seg: OneBotSegment, storage: &Storage) -> MessageSegme
                             .and_then(|n| storage.find_actor_display_by_numeric_id(n).ok().flatten())
                             .map(|(_, name)| name)
                     })
-                    .or_else(|| Some(qq));
+                    .or(Some(qq));
                 MessageSegment::At {
                     target_id: raw_id,
                     target_numeric_id: numeric,
@@ -854,8 +854,8 @@ pub async fn ingest_media_source_async(
     // Remote HTTP(S) download & local BlobStore caching
     if file_ref.starts_with("http://") || file_ref.starts_with("https://") {
         // Avoid self-fetching if already pointing to our own LocalMediaProxy `/media/{hash}`
-        if let Some(base) = media_base_url {
-            if let Some(rest) = file_ref.strip_prefix(&format!("{base}/media/")) {
+        if let Some(base) = media_base_url
+            && let Some(rest) = file_ref.strip_prefix(&format!("{base}/media/")) {
                 let hash = rest.split(['?', '#']).next().unwrap_or(rest);
                 if let Ok(Some(meta)) = storage.get_blob_meta(hash) {
                     return Some(IngestedBlob {
@@ -869,7 +869,6 @@ pub async fn ingest_media_source_async(
                     });
                 }
             }
-        }
 
         let resp = match shared_http_client().get(file_ref).send().await {
             Ok(r) if r.status().is_success() => r,
@@ -883,12 +882,11 @@ pub async fn ingest_media_source_async(
             }
         };
 
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_REMOTE_MEDIA_BYTES {
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_REMOTE_MEDIA_BYTES {
                 tracing::warn!(url = %file_ref, len, "OneBot remote media exceeds 50MB limit");
                 return None;
             }
-        }
 
         let content_type = resp
             .headers()
@@ -929,8 +927,8 @@ fn ingest_media_local_or_b64(
 ) -> Option<IngestedBlob> {
     if let Some(b64) = file_ref.strip_prefix("base64://") {
         let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
-            if let Ok(meta) = storage.put_blob_bytes(
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned)
+            && let Ok(meta) = storage.put_blob_bytes(
                 &bytes,
                 Some(default_filename.to_string()),
                 fallback_mime.map(|s| s.to_string()),
@@ -946,7 +944,6 @@ fn ingest_media_local_or_b64(
                     size: meta.size,
                 });
             }
-        }
         return None;
     }
 
@@ -959,8 +956,8 @@ fn ingest_media_local_or_b64(
             } else {
                 Some(header.trim().to_string())
             };
-            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
-                if let Ok(meta) =
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned)
+                && let Ok(meta) =
                     storage.put_blob_bytes(&bytes, Some(default_filename.to_string()), mime)
                 {
                     let url = media_base_url.map(|base| format!("{base}/media/{}", meta.hash));
@@ -974,7 +971,6 @@ fn ingest_media_local_or_b64(
                         size: meta.size,
                     });
                 }
-            }
         }
         return None;
     }
@@ -1001,8 +997,8 @@ fn ingest_media_local_or_b64(
     }
 
     // Already a known blob hash in BlobStore
-    if file_ref.len() == 64 && file_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-        if let Ok(Some(meta)) = storage.get_blob_meta(file_ref) {
+    if file_ref.len() == 64 && file_ref.chars().all(|c| c.is_ascii_hexdigit())
+        && let Ok(Some(meta)) = storage.get_blob_meta(file_ref) {
             let url = media_base_url.map(|base| format!("{base}/media/{}", meta.hash));
             return Some(IngestedBlob {
                 hash: meta.hash,
@@ -1014,11 +1010,10 @@ fn ingest_media_local_or_b64(
                 size: meta.size,
             });
         }
-    }
 
     let path = Path::new(file_ref);
-    if path.is_file() {
-        if let Ok(meta) = storage.put_blob_file(path) {
+    if path.is_file()
+        && let Ok(meta) = storage.put_blob_file(path) {
             let url = media_base_url.map(|base| format!("{base}/media/{}", meta.hash));
             return Some(IngestedBlob {
                 hash: meta.hash,
@@ -1030,7 +1025,6 @@ fn ingest_media_local_or_b64(
                 size: meta.size,
             });
         }
-    }
 
     None
 }
@@ -1053,13 +1047,12 @@ fn percent_decode_path(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -1097,11 +1090,10 @@ pub fn onebot_emoji_id_to_unicode(emoji_id: &str) -> String {
     }
     // NapCat also uses decimal Unicode codepoints >= 0x1F000 (e.g. "128077" -> '👍')
     if let Ok(cp) = trimmed.parse::<u32>() {
-        if cp >= 0x2600 {
-            if let Some(ch) = char::from_u32(cp) {
+        if cp >= 0x2600
+            && let Some(ch) = char::from_u32(cp) {
                 return ch.to_string();
             }
-        }
         return format!("[face:{cp}]");
     }
     trimmed.to_string()

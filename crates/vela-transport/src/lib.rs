@@ -3,9 +3,16 @@ pub mod iroh_transport;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::broadcast;
-use vela_protocol::{ChatMessage, GroupMember, WireEnvelope};
+use vela_protocol::{ChatMessage, GroupMember, GroupSyncGovernance, WireEnvelope};
 
 pub use iroh_transport::{IrohConfig, IrohRelayConfig, IrohTransport, VELA_SYNC_ALPN};
+
+#[derive(Debug, Clone)]
+pub struct HistorySyncResult {
+    pub messages: Vec<ChatMessage>,
+    pub members: Vec<GroupMember>,
+    pub governance: Option<GroupSyncGovernance>,
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -65,7 +72,7 @@ pub trait ImTransport: Send + Sync {
         _group_id: &str,
         _since_timestamp: i64,
         _limit: usize,
-    ) -> Result<Option<(Vec<ChatMessage>, Vec<GroupMember>)>, TransportError> {
+    ) -> Result<Option<HistorySyncResult>, TransportError> {
         Ok(None)
     }
 

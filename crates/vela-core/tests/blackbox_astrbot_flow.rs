@@ -30,6 +30,7 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
         let mut saw_self_id = false;
         let mut saw_role = false;
 
+        #[allow(clippy::result_large_err)]
         let ws = accept_hdr_async(stream, |req: &Request, resp: Response| {
             let headers = req.headers();
             if headers
@@ -183,12 +184,11 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
     // Wait until Bot reaches Connected state.
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(UiEvent::BotStatusChanged { bot_id, state }) = events.recv().await {
-                if bot_id == bot.id && matches!(state, vela_protocol::BotConnectionState::Connected)
+            if let Ok(UiEvent::BotStatusChanged { bot_id, state }) = events.recv().await
+                && bot_id == bot.id && matches!(state, vela_protocol::BotConnectionState::Connected)
                 {
                     break;
                 }
-            }
         }
     })
     .await
@@ -213,11 +213,10 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
     // Wait for Bot's reply event to arrive in VelaCore.
     let bot_reply = timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(UiEvent::MessageAppended(msg)) = events.recv().await {
-                if msg.sender_kind == SenderKind::Bot && msg.conversation_id == group.id {
+            if let Ok(UiEvent::MessageAppended(msg)) = events.recv().await
+                && msg.sender_kind == SenderKind::Bot && msg.conversation_id == group.id {
                     break msg;
                 }
-            }
         }
     })
     .await

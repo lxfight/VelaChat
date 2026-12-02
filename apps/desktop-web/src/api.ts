@@ -62,6 +62,10 @@ export async function exportConversationJson(conversationId: string): Promise<st
   return invoke<string>('export_conversation_json', { conversationId });
 }
 
+export async function exportContactTicket(): Promise<string> {
+  return invoke<string>('export_contact_ticket');
+}
+
 export async function exportIdentityBackup(): Promise<string> {
   return invoke<string>('export_identity_backup');
 }
@@ -104,6 +108,12 @@ export type TrayNavAction = 'chat' | 'bots' | 'settings';
 
 export async function subscribeTrayActions(handler: (action: TrayNavAction) => void): Promise<UnlistenFn> {
   return listen<TrayNavAction>('vela://tray-action', (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeFocusConversation(handler: (conversationId: string) => void): Promise<UnlistenFn> {
+  return listen<string>('vela://focus-conversation', (event) => {
     handler(event.payload);
   });
 }

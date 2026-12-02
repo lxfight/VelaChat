@@ -173,11 +173,10 @@ impl TestHarness {
     async fn wait_webhook_matching(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(Some((_, val))) = timeout(Duration::from_millis(400), self.webhook_rx.recv()).await {
-                if pred(&val) {
+            if let Ok(Some((_, val))) = timeout(Duration::from_millis(400), self.webhook_rx.recv()).await
+                && pred(&val) {
                     return val;
                 }
-            }
         }
         panic!("did not receive expected webhook event before timeout");
     }
@@ -725,11 +724,9 @@ async fn bb_onebot_05_emoji_reactions_and_pokes() {
     while poke_count < 3 && tokio::time::Instant::now() < deadline {
         if let Ok(Ok(UiEvent::PokeReceived { sender_name, .. })) =
             timeout(Duration::from_millis(300), ui_rx.recv()).await
-        {
-            if sender_name == "NapCat兼容Bot" {
+            && sender_name == "NapCat兼容Bot" {
                 poke_count += 1;
             }
-        }
     }
     assert_eq!(poke_count, 3, "all 3 poke APIs must emit UiEvent::PokeReceived");
 

@@ -105,11 +105,10 @@ async fn blackbox_p2p_two_nodes_catchup_and_astrbot_roundtrip() {
 
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(UiEvent::BotStatusChanged { bot_id, state }) = events_a.recv().await {
-                if bot_id == bot.id && matches!(state, BotConnectionState::Connected) {
+            if let Ok(UiEvent::BotStatusChanged { bot_id, state }) = events_a.recv().await
+                && bot_id == bot.id && matches!(state, BotConnectionState::Connected) {
                     break;
                 }
-            }
         }
     })
     .await
@@ -199,11 +198,10 @@ async fn blackbox_p2p_two_nodes_catchup_and_astrbot_roundtrip() {
 
     let bot_reply_on_b = timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(UiEvent::MessageAppended(msg)) = events_b.recv().await {
-                if msg.conversation_id == group.id && msg.sender_kind == SenderKind::Bot {
+            if let Ok(UiEvent::MessageAppended(msg)) = events_b.recv().await
+                && msg.conversation_id == group.id && msg.sender_kind == SenderKind::Bot {
                     break msg;
                 }
-            }
         }
     })
     .await

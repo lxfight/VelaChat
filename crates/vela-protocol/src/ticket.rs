@@ -2,9 +2,10 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::model::{ChatMessage, GroupMember};
+use crate::model::{ChatMessage, GroupMember, GroupSyncGovernance};
 
 pub const TICKET_PREFIX: &str = "vela1:";
+pub const CONTACT_TICKET_PREFIX: &str = "vela-peer1:";
 
 #[derive(Debug, Error)]
 pub enum TicketError {
@@ -66,6 +67,76 @@ impl GroupInviteTicket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactInviteTicket {
+    pub peer_id: String,
+    pub numeric_id: i64,
+    pub nickname: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub avatar_blob: Option<String>,
+    pub peer_addr: String,
+}
+
+impl ContactInviteTicket {
+    /// Deterministic, symmetric 1v1 P2P DM conversation ID shared by both peers.
+    pub fn canonical_dm_conv_id(peer_a: &str, peer_b: &str) -> String {
+        let (first, second) = if peer_a <= peer_b {
+            (peer_a, peer_b)
+        } else {
+            (peer_b, peer_a)
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"velachat:dm-conv:v1:");
+        hasher.update(first.as_bytes());
+        hasher.update(b":");
+        hasher.update(second.as_bytes());
+        let hex_hash = hasher.finalize().to_hex().to_string();
+        format!("peer-{}", &hex_hash[..24])
+    }
+
+    /// Deterministic 32-byte Iroh Gossip topic for a 1v1 P2P DM channel.
+    pub fn canonical_dm_topic_bytes(peer_a: &str, peer_b: &str) -> [u8; 32] {
+        let (first, second) = if peer_a <= peer_b {
+            (peer_a, peer_b)
+        } else {
+            (peer_b, peer_a)
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"velachat:dm-topic:v1:");
+        hasher.update(first.as_bytes());
+        hasher.update(b":");
+        hasher.update(second.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn encode(&self) -> Result<String, TicketError> {
+        let json = serde_json::to_vec(self)
+            .map_err(|e| TicketError::InvalidPayload(e.to_string()))?;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+        Ok(format!("{CONTACT_TICKET_PREFIX}{encoded}"))
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, TicketError> {
+        let trimmed = raw.trim();
+        let body = trimmed
+            .strip_prefix(CONTACT_TICKET_PREFIX)
+            .ok_or(TicketError::InvalidPrefix)?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|e| TicketError::InvalidEncoding(e.to_string()))?;
+        let ticket: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| TicketError::InvalidPayload(e.to_string()))?;
+        if ticket.peer_id.trim().is_empty() || ticket.peer_addr.trim().is_empty() {
+            return Err(TicketError::InvalidPayload(
+                "contact ticket missing peer_id or peer_addr".into(),
+            ));
+        }
+        Ok(ticket)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SyncRequest {
     FetchHistory {
@@ -84,6 +155,8 @@ pub enum SyncResponseHeader {
     History {
         messages: Vec<ChatMessage>,
         members: Vec<GroupMember>,
+        #[serde(default)]
+        governance: Option<GroupSyncGovernance>,
     },
     BlobFound {
         hash: String,
