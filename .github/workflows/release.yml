@@ -156,6 +156,7 @@ jobs:
         working-directory: crates/vela-desktop
         env:
           NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: cargo tauri build --target ${{ matrix.target }}
 
       - name: Build headless daemon binary (Linux)

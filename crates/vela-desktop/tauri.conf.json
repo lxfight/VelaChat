@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "io.velachat.desktop",
   "build": {
-    "beforeBuildCommand": "pnpm --dir ../../apps/desktop-web build",
+    "beforeBuildCommand": "pnpm --dir ../apps/desktop-web build",
     "frontendDist": "../../apps/desktop-web/dist",
     "devUrl": "http://localhost:5173"
   },
