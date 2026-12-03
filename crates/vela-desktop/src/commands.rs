@@ -11,8 +11,8 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use vela_core::VelaCore;
 use vela_protocol::{
-    AppCommand, AppSettings, BotConfig, BotConnectionState, ChatMessage, Contact, Conversation,
-    ConversationKind, GroupAnnouncement, GroupMember, MessageReaction, UserProfile,
+    AccessRequest, AppCommand, AppSettings, BotConfig, BotConnectionState, ChatMessage, Contact,
+    Conversation, ConversationKind, GroupAnnouncement, GroupMember, MessageReaction, UserProfile,
 };
 
 use crate::notify;
@@ -20,7 +20,7 @@ use crate::platform::{
     WinMenuThemeMode, apply_windows_chrome_colors, apply_windows_menu_theme, sync_auto_launch,
 };
 use crate::updater::{AppInfoDto, UpdaterState};
-use vela_core::updater::UpdateCheckResult;
+use vela_core::updater::{PendingUpdateManifest, UpdateCheckResult};
 
 pub struct AppState {
     pub core: VelaCore,
@@ -33,6 +33,7 @@ pub struct InitialSnapshotDto {
     pub settings: AppSettings,
     pub conversations: Vec<Conversation>,
     pub contacts: Vec<Contact>,
+    pub access_requests: Vec<AccessRequest>,
     pub my_contact_ticket: Option<String>,
     pub bots: Vec<(BotConfig, BotConnectionState)>,
     pub messages_by_conv: HashMap<String, Vec<ChatMessage>>,
@@ -94,6 +95,7 @@ pub async fn get_snapshot(
     let settings = core.load_settings().unwrap_or_default();
     let conversations = core.list_conversations().map_err(|e| e.to_string())?;
     let contacts = core.list_contacts().unwrap_or_default();
+    let access_requests = core.list_access_requests().unwrap_or_default();
     let my_contact_ticket = core.export_contact_ticket().ok();
     let bots = core.list_bots().map_err(|e| e.to_string())?;
 
@@ -138,6 +140,7 @@ pub async fn get_snapshot(
         settings,
         conversations,
         contacts,
+        access_requests,
         my_contact_ticket,
         bots,
         messages_by_conv,
@@ -411,6 +414,11 @@ pub fn get_app_info() -> AppInfoDto {
 }
 
 #[tauri::command]
+pub fn get_pending_update(state: State<'_, Arc<AppState>>) -> Option<PendingUpdateManifest> {
+    state.updater.get_pending_update()
+}
+
+#[tauri::command]
 pub async fn check_for_updates(
     state: State<'_, Arc<AppState>>,
 ) -> Result<UpdateCheckResult, String> {
@@ -418,16 +426,30 @@ pub async fn check_for_updates(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn download_update(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     download_url: String,
     asset_name: String,
     expected_sha256: Option<String>,
+    version: Option<String>,
+    release_name: Option<String>,
+    release_notes: Option<String>,
+    release_url: Option<String>,
 ) -> Result<String, String> {
     state
         .updater
-        .download_update(app, download_url, asset_name, expected_sha256)
+        .download_update(
+            app,
+            download_url,
+            asset_name,
+            expected_sha256,
+            version,
+            release_name,
+            release_notes,
+            release_url,
+        )
         .await
 }
 
@@ -441,8 +463,15 @@ pub fn install_downloaded_update(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     downloaded_path: Option<String>,
+    silent: Option<bool>,
+    relaunch: Option<bool>,
 ) -> Result<(), String> {
-    state.updater.install_downloaded(&app, downloaded_path)
+    state.updater.install_downloaded(
+        &app,
+        downloaded_path,
+        silent.unwrap_or(true),
+        relaunch.unwrap_or(true),
+    )
 }
 
 #[tauri::command]

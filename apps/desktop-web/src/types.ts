@@ -22,6 +22,34 @@ export interface UserProfile {
   avatar_blob: string | null;
   kind: SenderKind;
   online: boolean;
+  profile_initialized?: boolean;
+}
+
+export type GroupJoinPolicy = 'open' | 'approval_required';
+
+export type AccessRequestKind = 'group_join' | 'friend';
+export type AccessRequestDirection = 'incoming' | 'outgoing';
+export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface AccessRequest {
+  id: string;
+  kind: AccessRequestKind;
+  direction: AccessRequestDirection;
+  target_id: string;
+  target_title: string;
+  requester_id: string;
+  requester_numeric_id: number;
+  requester_name: string;
+  requester_bio: string;
+  requester_avatar: string | null;
+  requester_peer_addr: string;
+  reason: string;
+  status: AccessRequestStatus;
+  reject_reason: string;
+  responder_peer_addrs: string[];
+  granted_topic_hex: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface Conversation {
@@ -33,6 +61,7 @@ export interface Conversation {
   announcement: string;
   avatar_blob: string | null;
   group_mode: GroupMode;
+  join_policy?: GroupJoinPolicy;
   pinned: boolean;
   muted: boolean;
   unread_count: number;
@@ -144,6 +173,8 @@ export interface ProtocolLogEntry {
   payload: string;
 }
 
+export type UpdateMode = 'auto_silent' | 'notify_only' | 'manual';
+
 export interface AppSettings {
   theme_mode: 'system' | 'light' | 'dark' | string;
   notifications_enabled: boolean;
@@ -155,6 +186,20 @@ export interface AppSettings {
   sound_enabled: boolean;
   auto_check_updates: boolean;
   ignored_update_version: string;
+  friend_approval_required: boolean;
+  update_mode: UpdateMode;
+  apply_update_on_exit: boolean;
+}
+
+export interface PendingUpdateManifest {
+  version: string;
+  file_path: string;
+  asset_name: string;
+  sha256: string | null;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  prepared_at: number;
 }
 
 export interface AppInfoDto {
@@ -193,6 +238,7 @@ export interface InitialSnapshotDto {
   settings: AppSettings;
   conversations: Conversation[];
   contacts: Contact[];
+  access_requests: AccessRequest[];
   my_contact_ticket: string | null;
   bots: [BotConfig, BotConnectionState][];
   messages_by_conv: Record<string, ChatMessage[]>;

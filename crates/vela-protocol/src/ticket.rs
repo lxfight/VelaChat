@@ -2,7 +2,9 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::model::{ChatMessage, GroupMember, GroupSyncGovernance};
+use crate::model::{
+    AccessRequestKind, AccessRequestStatus, ChatMessage, GroupMember, GroupSyncGovernance,
+};
 
 pub const TICKET_PREFIX: &str = "vela1:";
 pub const CONTACT_TICKET_PREFIX: &str = "vela-peer1:";
@@ -24,9 +26,14 @@ pub struct GroupInviteTicket {
     pub group_id: String,
     pub title: String,
     /// 32-byte topic identifier encoded as 64 hex chars.
+    /// Empty when `requires_approval == true` so the gossip channel key is never leaked before approval.
+    #[serde(default)]
     pub topic_hex: String,
     /// Serialized transport-specific bootstrap peer addresses (e.g. JSON `iroh::EndpointAddr`).
     pub bootstrap_peers: Vec<String>,
+    /// When true, joining requires approval from an owner/admin via direct `VELA_SYNC_ALPN` handshake.
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 impl GroupInviteTicket {
@@ -61,7 +68,9 @@ impl GroupInviteTicket {
             .map_err(|e| TicketError::InvalidEncoding(e.to_string()))?;
         let ticket: Self = serde_json::from_slice(&bytes)
             .map_err(|e| TicketError::InvalidPayload(e.to_string()))?;
-        let _ = ticket.topic_bytes()?;
+        if !ticket.requires_approval {
+            let _ = ticket.topic_bytes()?;
+        }
         Ok(ticket)
     }
 }
@@ -147,6 +156,57 @@ pub enum SyncRequest {
     FetchBlob {
         hash: String,
     },
+    RequestGroupJoin {
+        request_id: String,
+        group_id: String,
+        requester_id: String,
+        requester_numeric_id: i64,
+        requester_name: String,
+        #[serde(default)]
+        requester_bio: String,
+        #[serde(default)]
+        requester_avatar: Option<String>,
+        requester_peer_addr: String,
+        #[serde(default)]
+        reason: String,
+    },
+    RequestFriend {
+        request_id: String,
+        requester_id: String,
+        requester_numeric_id: i64,
+        requester_name: String,
+        #[serde(default)]
+        requester_bio: String,
+        #[serde(default)]
+        requester_avatar: Option<String>,
+        requester_peer_addr: String,
+        #[serde(default)]
+        reason: String,
+    },
+    DeliverApproval {
+        request_id: String,
+        kind: AccessRequestKind,
+        target_id: String,
+        target_title: String,
+        approved: bool,
+        #[serde(default)]
+        reject_reason: String,
+        #[serde(default)]
+        granted_topic_hex: Option<String>,
+        #[serde(default)]
+        bootstrap_peers: Vec<String>,
+        responder_id: String,
+        responder_numeric_id: i64,
+        responder_name: String,
+        #[serde(default)]
+        responder_bio: String,
+        #[serde(default)]
+        responder_avatar: Option<String>,
+        responder_peer_addr: String,
+    },
+    PollRequestStatus {
+        request_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +223,33 @@ pub enum SyncResponseHeader {
         filename: Option<String>,
         mime: Option<String>,
         size: u64,
+    },
+    RequestAccepted {
+        request_id: String,
+        status: AccessRequestStatus,
+        #[serde(default)]
+        reject_reason: String,
+        #[serde(default)]
+        granted_topic_hex: Option<String>,
+        #[serde(default)]
+        bootstrap_peers: Vec<String>,
+        #[serde(default)]
+        target_title: String,
+        #[serde(default)]
+        responder_id: String,
+        #[serde(default)]
+        responder_numeric_id: i64,
+        #[serde(default)]
+        responder_name: String,
+        #[serde(default)]
+        responder_bio: String,
+        #[serde(default)]
+        responder_avatar: Option<String>,
+        #[serde(default)]
+        responder_peer_addr: String,
+    },
+    Forbidden {
+        message: String,
     },
     NotFound,
     Error {

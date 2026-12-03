@@ -335,6 +335,13 @@ impl Storage {
                     params![av, group_id],
                 )?;
             }
+            if let Some(policy) = gov.join_policy {
+                let policy_s = enum_to_str(&policy)?;
+                tx.execute(
+                    "UPDATE conversations SET join_policy = ?1 WHERE id = ?2",
+                    params![policy_s, group_id],
+                )?;
+            }
 
             if !gov.announcements.is_empty() {
                 tx.execute(
@@ -399,7 +406,7 @@ impl Storage {
             } else {
                 tx.query_row(
                     "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                            unread_count, has_mention, last_message_preview, last_message_at, created_at
+                            unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                      FROM conversations WHERE id = ?1",
                     params![group_id],
                     row_to_conversation,

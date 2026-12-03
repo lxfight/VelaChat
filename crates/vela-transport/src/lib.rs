@@ -3,7 +3,10 @@ pub mod iroh_transport;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::broadcast;
-use vela_protocol::{ChatMessage, GroupMember, GroupSyncGovernance, WireEnvelope};
+use vela_protocol::{
+    AccessRequest, AccessRequestKind, ChatMessage, GroupMember, GroupSyncGovernance, SyncRequest,
+    SyncResponseHeader, WireEnvelope,
+};
 
 pub use iroh_transport::{IrohConfig, IrohRelayConfig, IrohTransport, VELA_SYNC_ALPN};
 
@@ -12,6 +15,28 @@ pub struct HistorySyncResult {
     pub messages: Vec<ChatMessage>,
     pub members: Vec<GroupMember>,
     pub governance: Option<GroupSyncGovernance>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SyncEvent {
+    AccessRequestReceived(AccessRequest),
+    AutoApprovedFriend(AccessRequest),
+    ApprovalDelivered {
+        request_id: String,
+        kind: AccessRequestKind,
+        target_id: String,
+        target_title: String,
+        approved: bool,
+        reject_reason: String,
+        granted_topic_hex: Option<String>,
+        bootstrap_peers: Vec<String>,
+        responder_id: String,
+        responder_numeric_id: i64,
+        responder_name: String,
+        responder_bio: String,
+        responder_avatar: Option<String>,
+        responder_peer_addr: String,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -65,6 +90,21 @@ pub trait ImTransport: Send + Sync {
     ) -> Result<(), TransportError>;
 
     fn subscribe_inbound(&self) -> broadcast::Receiver<InboundPacket>;
+
+    fn subscribe_sync_events(&self) -> broadcast::Receiver<SyncEvent> {
+        let (_tx, rx) = broadcast::channel(16);
+        rx
+    }
+
+    async fn send_sync_request(
+        &self,
+        _peer_addr_json: &str,
+        _req: SyncRequest,
+    ) -> Result<SyncResponseHeader, TransportError> {
+        Err(TransportError::Io(
+            "current transport does not support direct peer sync requests".into(),
+        ))
+    }
 
     async fn fetch_history(
         &self,

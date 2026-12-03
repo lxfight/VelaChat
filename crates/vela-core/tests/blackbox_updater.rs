@@ -13,7 +13,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use vela_core::updater::{
-    check_for_updates_from_url, download_update_asset, is_newer_version, parse_sha256_for_file,
+    PendingUpdateManifest, check_for_updates_from_url, download_update_asset, is_newer_version,
+    load_valid_pending_update, parse_sha256_for_file, save_pending_update,
 };
 use vela_protocol::AppSettings;
 
@@ -341,6 +342,46 @@ async fn bb_updater_01_github_releases_semver_download_and_sha256() {
     assert!(cancel_err.to_string().contains("取消"));
     assert!(!cancelled_dest.exists());
     assert!(cancel_now.load(Ordering::Relaxed));
+
+    // 7. Silent pending update manifest persistence, SHA-256 re-verification, and stale cleanup
+    let manifest = PendingUpdateManifest {
+        version: "0.2.0".into(),
+        file_path: saved.to_string_lossy().to_string(),
+        asset_name: "VelaChat_0.2.0_x64-setup.exe".into(),
+        sha256: Some(expected_sha256.clone()),
+        release_name: "VelaChat v0.2.0".into(),
+        release_notes: "Silent update notes".into(),
+        release_url: "https://github.com/lxfight/VelaChat/releases/tag/v0.2.0".into(),
+        prepared_at: 1_700_000_000_000,
+    };
+    save_pending_update(&tmp_dir, &manifest).expect("save pending manifest");
+    let loaded = load_valid_pending_update(&tmp_dir, "0.1.0")
+        .expect("valid staged update should load and pass SHA-256 recheck");
+    assert_eq!(loaded.version, "0.2.0");
+
+    // Once current version catches up to 0.2.0, stale manifest and installer are auto-cleaned
+    assert!(load_valid_pending_update(&tmp_dir, "0.2.0").is_none());
+    assert!(!saved.exists());
+
+    // Tampered installer file must fail secondary SHA-256 recheck and be discarded
+    let tampered_path = tmp_dir.join("VelaChat_0.3.0_x64-setup.exe");
+    std::fs::write(&tampered_path, b"corrupted installer bytes").unwrap();
+    save_pending_update(
+        &tmp_dir,
+        &PendingUpdateManifest {
+            version: "0.3.0".into(),
+            file_path: tampered_path.to_string_lossy().to_string(),
+            asset_name: "VelaChat_0.3.0_x64-setup.exe".into(),
+            sha256: Some(expected_sha256),
+            release_name: "VelaChat v0.3.0".into(),
+            release_notes: String::new(),
+            release_url: String::new(),
+            prepared_at: 1_700_000_000_000,
+        },
+    )
+    .unwrap();
+    assert!(load_valid_pending_update(&tmp_dir, "0.1.0").is_none());
+    assert!(!tampered_path.exists());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

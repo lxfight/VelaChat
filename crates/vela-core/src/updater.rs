@@ -43,6 +43,22 @@ pub struct UpdateDownloadProgress {
     pub stage: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpdateManifest {
+    pub version: String,
+    pub file_path: String,
+    pub asset_name: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub release_name: String,
+    #[serde(default)]
+    pub release_notes: String,
+    #[serde(default)]
+    pub release_url: String,
+    pub prepared_at: i64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -571,4 +587,80 @@ where
     });
 
     Ok(dest_path.to_path_buf())
+}
+
+/// Computes the lowercase hex SHA-256 digest of a local file.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).context("打开安装包文件失败")?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).context("读取安装包文件失败")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verifies a local file against an expected lowercase/uppercase hex SHA-256 digest.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool> {
+    let actual = compute_file_sha256(path)?;
+    Ok(actual.eq_ignore_ascii_case(expected_hex.trim()))
+}
+
+const PENDING_MANIFEST_FILE: &str = "pending_update.json";
+
+pub fn save_pending_update(updates_dir: &Path, manifest: &PendingUpdateManifest) -> Result<()> {
+    std::fs::create_dir_all(updates_dir).context("创建更新缓存目录失败")?;
+    let path = updates_dir.join(PENDING_MANIFEST_FILE);
+    let json = serde_json::to_string_pretty(manifest)?;
+    std::fs::write(path, json).context("写入待安装更新清单失败")?;
+    Ok(())
+}
+
+pub fn clear_pending_update(updates_dir: &Path) {
+    let _ = std::fs::remove_file(updates_dir.join(PENDING_MANIFEST_FILE));
+}
+
+/// Loads and validates a staged silent update manifest.
+/// Automatically cleans up stale manifests once the running version catches up or if verification fails.
+pub fn load_valid_pending_update(
+    updates_dir: &Path,
+    current_version: &str,
+) -> Option<PendingUpdateManifest> {
+    let manifest_path = updates_dir.join(PENDING_MANIFEST_FILE);
+    let raw = std::fs::read_to_string(&manifest_path).ok()?;
+    let manifest: PendingUpdateManifest = serde_json::from_str(&raw).ok()?;
+
+    if !is_newer_version(current_version, &manifest.version) {
+        let _ = std::fs::remove_file(&manifest.file_path);
+        clear_pending_update(updates_dir);
+        return None;
+    }
+
+    let file_path = PathBuf::from(&manifest.file_path);
+    let canon_dir = std::fs::canonicalize(updates_dir).ok()?;
+    let canon_file = std::fs::canonicalize(&file_path).ok()?;
+    if !canon_file.starts_with(&canon_dir) {
+        clear_pending_update(updates_dir);
+        return None;
+    }
+
+    if let Some(ref expected) = manifest.sha256
+        && !expected.trim().is_empty()
+    {
+        match verify_file_sha256(&canon_file, expected) {
+            Ok(true) => {}
+            _ => {
+                let _ = std::fs::remove_file(&canon_file);
+                clear_pending_update(updates_dir);
+                return None;
+            }
+        }
+    }
+
+    Some(manifest)
 }

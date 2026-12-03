@@ -7,12 +7,12 @@ use super::{Storage, StorageError, enum_to_str, resolve_numeric_id_inner, str_to
 impl Storage {
     pub fn load_or_create_identity(
         &self,
-        default_nickname: &str,
+        default_nickname: Option<&str>,
     ) -> Result<(LocalKeypair, UserProfile), StorageError> {
         self.with_conn(|conn| {
             let existing = conn
                 .query_row(
-                    "SELECT public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob
+                    "SELECT public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob, profile_initialized
                      FROM local_identity WHERE singleton = 1",
                     [],
                     |row| {
@@ -23,6 +23,7 @@ impl Storage {
                         let bio: String = row.get(4)?;
                         let presence_s: String = row.get(5)?;
                         let avatar_blob: Option<String> = row.get(6)?;
+                        let initialized: bool = row.get::<_, i32>(7)? != 0;
                         Ok((
                             LocalKeypair {
                                 secret_hex,
@@ -38,6 +39,7 @@ impl Storage {
                                 avatar_blob,
                                 kind: SenderKind::Human,
                                 online: true,
+                                profile_initialized: initialized,
                             },
                         ))
                     },
@@ -51,20 +53,30 @@ impl Storage {
             let keypair = LocalKeypair::generate();
             let numeric_id = resolve_numeric_id_inner(conn, "user", &keypair.public_hex)?;
             let now = Utc::now().timestamp_millis();
+            let initial_nick = default_nickname.map(str::trim).unwrap_or("");
+            let initialized = !initial_nick.is_empty();
             conn.execute(
-                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob, created_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, '', 'online', NULL, ?5)",
-                params![keypair.public_hex, keypair.secret_hex, numeric_id, default_nickname, now],
+                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob, profile_initialized, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, '', 'online', NULL, ?5, ?6)",
+                params![
+                    keypair.public_hex,
+                    keypair.secret_hex,
+                    numeric_id,
+                    initial_nick,
+                    initialized as i32,
+                    now
+                ],
             )?;
             let profile = UserProfile {
                 id: keypair.public_hex.clone(),
                 numeric_id,
-                nickname: default_nickname.to_string(),
+                nickname: initial_nick.to_string(),
                 bio: String::new(),
                 presence: UserPresence::Online,
                 avatar_blob: None,
                 kind: SenderKind::Human,
                 online: true,
+                profile_initialized: initialized,
             };
             Ok((keypair, profile))
         })
@@ -78,18 +90,21 @@ impl Storage {
         avatar_blob: Option<&str>,
     ) -> Result<UserProfile, StorageError> {
         let presence_str = enum_to_str(&presence)?;
+        let mark_init = !nickname.trim().is_empty();
         self.with_conn(|conn| {
             conn.execute(
                 "UPDATE local_identity
                  SET nickname = ?1,
                      bio = ?2,
                      presence = ?3,
-                     avatar_blob = CASE WHEN ?4 IS NULL THEN avatar_blob WHEN ?4 = '' THEN NULL ELSE ?4 END
+                     avatar_blob = CASE WHEN ?4 IS NULL THEN avatar_blob WHEN ?4 = '' THEN NULL ELSE ?4 END,
+                     profile_initialized = CASE WHEN ?5 != 0 THEN 1 ELSE profile_initialized END
                  WHERE singleton = 1",
-                params![nickname, bio, presence_str, avatar_blob],
+                params![nickname, bio, presence_str, avatar_blob, mark_init as i32],
             )?;
             let profile = conn.query_row(
-                "SELECT public_hex, numeric_id, nickname, bio, presence, avatar_blob FROM local_identity WHERE singleton = 1",
+                "SELECT public_hex, numeric_id, nickname, bio, presence, avatar_blob, profile_initialized
+                 FROM local_identity WHERE singleton = 1",
                 [],
                 |row| {
                     let presence_s: String = row.get(4)?;
@@ -103,6 +118,7 @@ impl Storage {
                         avatar_blob: row.get(5)?,
                         kind: SenderKind::Human,
                         online: true,
+                        profile_initialized: row.get::<_, i32>(6)? != 0,
                     })
                 },
             )?;
@@ -111,7 +127,7 @@ impl Storage {
     }
 
     pub fn update_nickname(&self, nickname: &str) -> Result<UserProfile, StorageError> {
-        let cur = self.load_or_create_identity(nickname)?.1;
+        let cur = self.load_or_create_identity(Some(nickname))?.1;
         self.update_profile(nickname, &cur.bio, cur.presence, cur.avatar_blob.as_deref())
     }
 
@@ -141,19 +157,22 @@ impl Storage {
         self.with_conn(|conn| {
             let numeric_id = resolve_numeric_id_inner(conn, "user", &backup.keypair.public_hex)?;
             let now = Utc::now().timestamp_millis();
+            let initialized = !backup.nickname.trim().is_empty();
             conn.execute(
-                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob, created_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, '', 'online', NULL, ?5)
+                "INSERT INTO local_identity (singleton, public_hex, secret_hex, numeric_id, nickname, bio, presence, avatar_blob, profile_initialized, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, '', 'online', NULL, ?5, ?6)
                  ON CONFLICT(singleton) DO UPDATE SET
                     public_hex = excluded.public_hex,
                     secret_hex = excluded.secret_hex,
                     numeric_id = excluded.numeric_id,
-                    nickname = excluded.nickname",
+                    nickname = excluded.nickname,
+                    profile_initialized = excluded.profile_initialized",
                 params![
                     backup.keypair.public_hex,
                     backup.keypair.secret_hex,
                     numeric_id,
                     backup.nickname,
+                    initialized as i32,
                     now
                 ],
             )?;
@@ -166,6 +185,7 @@ impl Storage {
                 avatar_blob: None,
                 kind: SenderKind::Human,
                 online: true,
+                profile_initialized: initialized,
             })
         })
     }

@@ -307,7 +307,7 @@ impl Storage {
                     updated_dm_conversation = tx
                         .query_row(
                             "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                                    unread_count, has_mention, last_message_preview, last_message_at, created_at
+                                    unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                              FROM conversations WHERE id = ?1",
                             params![dm_id],
                             row_to_conversation,

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  type AccessRequest,
   type AppSettings,
   type BotConfig,
   type BotConnectionState,
@@ -38,7 +39,7 @@ export type SettingsTab = 'appearance' | 'network' | 'security' | 'about';
 
 export type ActiveModal =
   | { kind: 'profile' }
-  | { kind: 'contacts' }
+  | { kind: 'contacts'; tab?: 'contacts' | 'requests' }
   | { kind: 'edit-group' }
   | { kind: 'group-announcements' }
   | { kind: 'forward-detail'; nodes: ForwardNode[]; title?: string }
@@ -64,6 +65,7 @@ interface ModalsProps {
   currentAnnouncements: GroupAnnouncement[];
   myGroupRole: MemberRole;
   contacts: Contact[];
+  accessRequests: AccessRequest[];
   myContactTicket: string | null;
   bots: [BotConfig, BotConnectionState][];
   groupTickets: Record<string, string>;
@@ -94,6 +96,7 @@ export function Modals({
   currentAnnouncements,
   myGroupRole,
   contacts,
+  accessRequests,
   myContactTicket,
   bots,
   groupTickets,
@@ -131,6 +134,7 @@ export function Modals({
 
   // Join ticket state
   const [joinTicket, setJoinTicket] = useState('');
+  const [joinReason, setJoinReason] = useState('');
 
   // Add bot state
   const [nbProto, setNbProto] = useState<BotProtocolMode>('reverse_ws');
@@ -197,6 +201,8 @@ export function Modals({
     return (
       <ContactModal
         contacts={contacts}
+        accessRequests={accessRequests}
+        initialTab={modal.tab || 'contacts'}
         myContactTicket={myContactTicket}
         mediaBaseUrl={mediaBaseUrl}
         isExiting={isExiting}
@@ -635,8 +641,15 @@ export function Modals({
             rows={3}
             value={joinTicket}
             onChange={(e) => setJoinTicket(e.target.value)}
-            placeholder="粘贴 vela1:... 邀请口令"
+            placeholder="粘贴 vela1:... 群邀请口令"
             className="w-full p-2.5 rounded-lg outline-none font-mono resize-none select-text"
+            style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
+          />
+          <input
+            value={joinReason}
+            onChange={(e) => setJoinReason(e.target.value)}
+            placeholder="验证附言（若目标群开启了入群审批，将展示给群主/管理员）"
+            className="w-full h-9 px-3 rounded-lg outline-none select-text"
             style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
           />
           <div className="flex justify-end gap-2">
@@ -656,8 +669,15 @@ export function Modals({
                   return;
                 }
                 try {
-                  await dispatchCommand({ JoinGroupByTicket: { ticket: joinTicket.trim() } });
-                  onToast('正在连接 P2P 群并同步历史...', 'info');
+                  await dispatchCommand({
+                    RequestJoinGroupByTicket: {
+                      ticket: joinTicket.trim(),
+                      reason: joinReason.trim(),
+                    },
+                  });
+                  setJoinTicket('');
+                  setJoinReason('');
+                  onToast('已提交加群请求（自由群将立即加入，审批群请等待群主同意）', 'info');
                   onClose();
                 } catch (err) {
                   onToast(`加群失败: ${String(err)}`, 'error');
@@ -666,7 +686,7 @@ export function Modals({
               className="px-4 py-1.5 rounded-lg text-white font-medium cursor-pointer"
               style={{ background: 'var(--v-accent)' }}
             >
-              加入
+              提交加入
             </button>
           </div>
         </div>
@@ -676,16 +696,64 @@ export function Modals({
 
   if (modal.kind === 'p2p-ticket' && currentConv) {
     const ticket = groupTickets[currentConv.id];
+    const approvalRequired = (currentConv.join_policy || 'open') === 'approval_required';
+    const canManagePolicy = myGroupRole === 'owner' || myGroupRole === 'admin';
     return (
-      <ModalShell title="P2P 邀请口令" maxWidth={460} isExiting={isExiting} onClose={onClose}>
+      <ModalShell title="P2P 联机与入群安全" maxWidth={480} isExiting={isExiting} onClose={onClose}>
         <div className="space-y-3 text-xs">
           {ticket ? (
-            <div className="p-3 rounded-lg font-mono break-all select-text" style={{ background: 'var(--v-input-bg)' }}>
-              {ticket}
-            </div>
+            <>
+              <div
+                className="p-3 rounded-xl flex items-center justify-between gap-2"
+                style={{ background: 'var(--v-input-bg)' }}
+              >
+                <div>
+                  <div className="font-medium" style={{ color: 'var(--v-text)' }}>
+                    入群需群主 / 管理员审批
+                  </div>
+                  <div className="text-[11px] mt-0.5" style={{ color: 'var(--v-text-muted)' }}>
+                    {approvalRequired
+                      ? '已开启：分享的邀请码不含频道密钥，必须审批通过后才能接收消息与同步历史'
+                      : '已关闭：持有口令的任何节点可直接加入群聊'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={!canManagePolicy}
+                  onClick={async () => {
+                    try {
+                      await dispatchCommand({
+                        ApplyGovernance: {
+                          group_id: currentConv.id,
+                          action: {
+                            kind: 'set_join_policy',
+                            policy: approvalRequired ? 'open' : 'approval_required',
+                          },
+                        },
+                      });
+                      onToast(
+                        approvalRequired
+                          ? '已切换为自由加入，并重新生成了群口令'
+                          : '已开启入群审批保护，并更新为受控邀请码',
+                        'success'
+                      );
+                    } catch (err) {
+                      onToast(`修改入群策略失败: ${String(err)}`, 'error');
+                    }
+                  }}
+                  className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer disabled:opacity-45 shrink-0"
+                  style={{ background: approvalRequired ? '#10b981' : '#71717a' }}
+                >
+                  {approvalRequired ? '审批保护' : '自由加入'}
+                </button>
+              </div>
+              <div className="p-3 rounded-lg font-mono break-all select-text" style={{ background: 'var(--v-input-bg)' }}>
+                {ticket}
+              </div>
+            </>
           ) : (
             <div style={{ color: 'var(--v-text-sec)' }}>
-              当前为本地群模式。点击下方按钮升级为去中心化 Iroh P2P 群聊并生成可分享的邀请口令。
+              当前为本地群模式。点击下方按钮升级为去中心化 Iroh P2P 群聊并生成受控邀请口令（默认开启入群审批保护）。
             </div>
           )}
           <div className="flex justify-between gap-2">
@@ -1168,6 +1236,30 @@ export function Modals({
 
             {setTab === 'security' && (
               <>
+                <div
+                  className="p-3.5 rounded-xl flex items-center justify-between gap-2"
+                  style={{ background: 'var(--v-input-bg)' }}
+                >
+                  <div>
+                    <div className="font-medium">添加我为好友时需要验证</div>
+                    <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                      开启后，通过好友码添加您需经审批同意，并自动拦截非好友私聊消息
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      saveSettings({ friend_approval_required: !settings.friend_approval_required })
+                    }
+                    className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer shrink-0"
+                    style={{
+                      background: settings.friend_approval_required ? 'var(--v-accent)' : '#71717a',
+                    }}
+                  >
+                    {settings.friend_approval_required ? '已开启' : '已关闭'}
+                  </button>
+                </div>
+
                 <div className="p-3.5 rounded-xl space-y-2.5" style={{ background: 'var(--v-input-bg)' }}>
                   <div className="flex items-center justify-between gap-2">
                     <div>

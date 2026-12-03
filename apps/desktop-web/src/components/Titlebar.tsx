@@ -5,9 +5,16 @@ import appIcon from '../assets/app-icon.png';
 interface TitlebarProps {
   onCloseToTrayNotice?: () => void;
   closeToTray: boolean;
+  readyUpdateVersion?: string | null;
+  onApplyReadyUpdate?: () => void;
 }
 
-export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
+export function Titlebar({
+  closeToTray,
+  onCloseToTrayNotice,
+  readyUpdateVersion,
+  onApplyReadyUpdate,
+}: TitlebarProps) {
   const win = getCurrentWindow();
   const [maximized, setMaximized] = useState(false);
   const isMac =
@@ -105,7 +112,21 @@ export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
           </span>
         </div>
 
-        <div className="w-12" />
+        <div className="flex items-center gap-2">
+          {readyUpdateVersion && onApplyReadyUpdate ? (
+            <button
+              type="button"
+              onClick={onApplyReadyUpdate}
+              title={`新版本 v${readyUpdateVersion} 已在后台完成下载与校验，点击静默更新并重启`}
+              className="px-2 py-0.5 rounded-full text-[10.5px] font-medium text-white cursor-pointer transition hover:brightness-110"
+              style={{ background: '#10b981' }}
+            >
+              更新就绪 v{readyUpdateVersion}
+            </button>
+          ) : (
+            <div className="w-12" />
+          )}
+        </div>
       </div>
     );
   }
@@ -133,6 +154,17 @@ export function Titlebar({ closeToTray, onCloseToTrayNotice }: TitlebarProps) {
       </div>
 
       <div className="flex items-center gap-1">
+        {readyUpdateVersion && onApplyReadyUpdate && (
+          <button
+            type="button"
+            onClick={onApplyReadyUpdate}
+            title={`新版本 v${readyUpdateVersion} 已在后台完成下载与校验，点击静默安装并重启`}
+            className="mr-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium text-white cursor-pointer transition hover:brightness-110"
+            style={{ background: '#10b981' }}
+          >
+            v{readyUpdateVersion} 已就绪 · 重启更新
+          </button>
+        )}
         <button
           type="button"
           onClick={handleMinimize}

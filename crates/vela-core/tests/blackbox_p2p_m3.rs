@@ -149,6 +149,16 @@ async fn bb_p2p_02_direct_dm_governance_catchup_and_typing() {
     // Part 2: Late-Joining P2P Group Governance Catch-Up Sync
     // -------------------------------------------------------------------------
     let grp = node_a.create_group("治理同步验证群".into(), vec![]).await.unwrap();
+    let _ = node_a.upgrade_group_to_p2p(&grp.id).await.unwrap();
+    node_a
+        .apply_governance(
+            &grp.id,
+            GovernanceAction::SetJoinPolicy {
+                policy: vela_protocol::GroupJoinPolicy::Open,
+            },
+        )
+        .await
+        .unwrap();
     let grp_ticket = node_a.upgrade_group_to_p2p(&grp.id).await.unwrap();
 
     // Alice configures group description, 2 announcements (1 pinned), 1 essence msg, and whole-ban BEFORE Bob joins

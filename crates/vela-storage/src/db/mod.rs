@@ -1,3 +1,4 @@
+mod access_requests;
 mod contacts;
 mod conversations;
 mod governance;
@@ -12,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use vela_protocol::{
     BotConfig, BotProtocolMode, ChatMessage, Conversation, ConversationKind, GroupAnnouncement,
-    GroupMember, GroupMode, MemberRole, MessageSegment, MessageStatus, SenderKind,
+    GroupJoinPolicy, GroupMember, GroupMode, MemberRole, MessageSegment, MessageStatus, SenderKind,
     deterministic_numeric_id,
 };
 
@@ -271,13 +272,51 @@ impl Storage {
                     updated_at INTEGER NOT NULL
                 );
 
-                INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '7');
+                CREATE TABLE IF NOT EXISTS access_requests (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    target_title TEXT NOT NULL,
+                    requester_id TEXT NOT NULL,
+                    requester_numeric_id INTEGER NOT NULL,
+                    requester_name TEXT NOT NULL,
+                    requester_bio TEXT NOT NULL DEFAULT '',
+                    requester_avatar TEXT,
+                    requester_peer_addr TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    reject_reason TEXT NOT NULL DEFAULT '',
+                    responder_peer_addrs_json TEXT NOT NULL DEFAULT '[]',
+                    granted_topic_hex TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_access_requests_status
+                    ON access_requests(direction, status, updated_at DESC);
+
+                INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '8');
                 ",
             )?;
             ensure_column(conn, "local_identity", "bio", "TEXT NOT NULL DEFAULT ''")?;
             ensure_column(conn, "local_identity", "presence", "TEXT NOT NULL DEFAULT 'online'")?;
+            let added_init_col = ensure_column(
+                conn,
+                "local_identity",
+                "profile_initialized",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            if added_init_col {
+                // Smooth migration: existing users who already have a non-empty nickname stay initialized.
+                conn.execute(
+                    "UPDATE local_identity SET profile_initialized = 1 WHERE TRIM(nickname) != ''",
+                    [],
+                )?;
+            }
             ensure_column(conn, "conversations", "description", "TEXT NOT NULL DEFAULT ''")?;
             ensure_column(conn, "conversations", "avatar_blob", "TEXT")?;
+            ensure_column(conn, "conversations", "join_policy", "TEXT NOT NULL DEFAULT 'open'")?;
             ensure_column(conn, "messages", "edited_at", "INTEGER")?;
             ensure_column(conn, "bots", "bio", "TEXT NOT NULL DEFAULT ''")?;
             ensure_column(conn, "bots", "avatar_blob", "TEXT")?;
@@ -307,18 +346,18 @@ fn ensure_column(
     table: &str,
     column: &str,
     ddl_type: &str,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let pragma = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&pragma)?;
     let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
     for c in cols {
         if c? == column {
-            return Ok(());
+            return Ok(false);
         }
     }
     let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {ddl_type}");
     conn.execute(&alter, [])?;
-    Ok(())
+    Ok(true)
 }
 
 fn resolve_numeric_id_inner(
@@ -372,6 +411,7 @@ fn str_to_enum<T: serde::de::DeserializeOwned>(raw: &str) -> rusqlite::Result<T>
 fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     let kind_s: String = row.get(2)?;
     let mode_s: String = row.get(7)?;
+    let policy_s: String = row.get(15)?;
     Ok(Conversation {
         id: row.get(0)?,
         numeric_id: row.get(1)?,
@@ -381,6 +421,7 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
         announcement: row.get(5)?,
         avatar_blob: row.get(6)?,
         group_mode: str_to_enum::<GroupMode>(&mode_s)?,
+        join_policy: str_to_enum::<GroupJoinPolicy>(&policy_s).unwrap_or_default(),
         pinned: row.get::<_, i32>(8)? != 0,
         muted: row.get::<_, i32>(9)? != 0,
         unread_count: row.get::<_, u32>(10)?,
@@ -493,7 +534,7 @@ fn sync_conversation_announcement_summary(
     )?;
     conn.query_row(
         "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                unread_count, has_mention, last_message_preview, last_message_at, created_at
+                unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
          FROM conversations WHERE id = ?1",
         params![group_id],
         row_to_conversation,

@@ -1,3 +1,4 @@
+mod approvals;
 mod governance;
 mod messaging;
 mod onebot_bridge;
@@ -43,7 +44,7 @@ impl CoreConfig {
         let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
             data_dir: base.join("VelaChat"),
-            default_nickname: "Vela 用户".to_string(),
+            default_nickname: String::new(),
             create_default_group: true,
             transport: TransportMode::Iroh(IrohConfig::default()),
         }
@@ -80,7 +81,12 @@ impl VelaCore {
     pub async fn start(config: CoreConfig) -> Result<Self> {
         let storage = Storage::open(&config.data_dir)
             .with_context(|| format!("failed to open storage at {:?}", config.data_dir))?;
-        let (keypair, profile) = storage.load_or_create_identity(&config.default_nickname)?;
+        let initial_nick = if config.default_nickname.trim().is_empty() {
+            None
+        } else {
+            Some(config.default_nickname.as_str())
+        };
+        let (keypair, profile) = storage.load_or_create_identity(initial_nick)?;
 
         let transport: Arc<dyn ImTransport> = match &config.transport {
             TransportMode::LocalOnly => Arc::new(LocalTransport::new()),
@@ -114,7 +120,12 @@ impl VelaCore {
     ) -> Result<Self> {
         let storage = Storage::open(&config.data_dir)
             .with_context(|| format!("failed to open storage at {:?}", config.data_dir))?;
-        let (keypair, profile) = storage.load_or_create_identity(&config.default_nickname)?;
+        let initial_nick = if config.default_nickname.trim().is_empty() {
+            None
+        } else {
+            Some(config.default_nickname.as_str())
+        };
+        let (keypair, profile) = storage.load_or_create_identity(initial_nick)?;
         Self::start_initialized(config, storage, keypair, profile, transport).await
     }
 
@@ -162,8 +173,11 @@ impl VelaCore {
             *gw_guard = Some(gateway.clone());
         }
 
-        if config.create_default_group && core.inner.storage.list_conversations()?.is_empty() {
-            core.create_group("Vela 本地实验群".to_string(), vec![])
+        if config.create_default_group
+            && core.profile().profile_initialized
+            && core.inner.storage.list_conversations()?.is_empty()
+        {
+            core.create_group("Vela 本地群聊".to_string(), vec![])
                 .await?;
         }
 
@@ -174,6 +188,7 @@ impl VelaCore {
         }
 
         core.spawn_inbound_transport_loop();
+        core.spawn_sync_events_loop();
 
         // Automatically rejoin persisted P2P groups on boot and trigger catch-up sync.
         if let Ok(p2p_metas) = core.inner.storage.list_group_p2p_metas() {
@@ -556,6 +571,15 @@ impl VelaCore {
                 self.update_profile(nickname, bio, presence, avatar_blob)
                     .await?;
             }
+            AppCommand::CompleteOnboarding {
+                nickname,
+                bio,
+                avatar_blob,
+                create_starter_group,
+            } => {
+                self.complete_onboarding(nickname, bio, avatar_blob, create_starter_group)
+                    .await?;
+            }
             AppCommand::ImportBlobFile {
                 conversation_id,
                 path,
@@ -596,6 +620,9 @@ impl VelaCore {
                         message: format!("通过口令加群失败: {err}"),
                     });
                 }
+            }
+            AppCommand::RequestJoinGroupByTicket { ticket, reason } => {
+                self.request_join_group_by_ticket(&ticket, &reason).await?;
             }
             AppCommand::SyncGroupHistory { group_id } => {
                 let _ = self.sync_group_history(&group_id).await;
@@ -655,6 +682,23 @@ impl VelaCore {
             }
             AppCommand::AddContactByTicket { ticket } => {
                 self.add_contact_by_ticket(&ticket).await?;
+            }
+            AppCommand::RequestContactByTicket { ticket, reason } => {
+                self.request_contact_by_ticket(&ticket, &reason).await?;
+            }
+            AppCommand::ReviewAccessRequest {
+                request_id,
+                approve,
+                reject_reason,
+            } => {
+                self.review_access_request(&request_id, approve, &reject_reason)
+                    .await?;
+            }
+            AppCommand::PollOutgoingRequests => {
+                let _ = self.poll_outgoing_requests().await?;
+                if let Ok(list) = self.list_access_requests() {
+                    self.emit(UiEvent::AccessRequestsSynced(list));
+                }
             }
             AppCommand::OpenContactChat { peer_id } => {
                 self.open_contact_chat(&peer_id).await?;

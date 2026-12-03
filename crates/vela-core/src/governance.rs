@@ -4,9 +4,11 @@ use serde_json::json;
 use uuid::Uuid;
 use vela_protocol::{
     ActorProfileSync, AvatarPatch, BotConfig, BotConnectionState, Conversation, ConversationKind,
-    GovernanceAction, GroupAnnouncement, GroupMember, GroupMode, GroupModerationState, MemberRole,
-    SenderKind, UiEvent, UserPresence, UserProfile, WireEnvelope,
+    GovernanceAction, GroupAnnouncement, GroupInviteTicket, GroupJoinPolicy, GroupMember,
+    GroupMode, GroupModerationState, MemberRole, SenderKind, UiEvent, UserPresence, UserProfile,
+    WireEnvelope,
 };
+use vela_storage::GroupP2pMeta;
 
 use crate::VelaCore;
 
@@ -67,6 +69,35 @@ impl VelaCore {
 
         let sync = ActorProfileSync::from_user(&updated, previous_name, avatar_patch);
         self.broadcast_actor_sync(&sync).await;
+        Ok(updated)
+    }
+
+    pub async fn complete_onboarding(
+        &self,
+        nickname: String,
+        bio: String,
+        avatar_blob: Option<String>,
+        create_starter_group: bool,
+    ) -> Result<UserProfile> {
+        let trimmed = nickname.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("请填写您的用户昵称"));
+        }
+        if trimmed.chars().count() > 32 {
+            return Err(anyhow!("用户昵称长度不能超过 32 个字符"));
+        }
+        let updated = self
+            .update_profile(
+                trimmed.to_string(),
+                bio.trim().to_string(),
+                UserPresence::Online,
+                avatar_blob,
+            )
+            .await?;
+
+        if create_starter_group && self.inner.storage.list_conversations()?.is_empty() {
+            let _ = self.create_group("我的首个群聊".to_string(), vec![]).await;
+        }
         Ok(updated)
     }
 
@@ -410,6 +441,40 @@ impl VelaCore {
                 }))
                 .await;
             }
+            GovernanceAction::SetJoinPolicy { policy } => {
+                if let Some(updated_conv) =
+                    self.inner.storage.set_group_join_policy(group_id, policy)?
+                {
+                    self.emit(UiEvent::ConversationUpdated(updated_conv.clone()));
+                    if updated_conv.group_mode == GroupMode::P2p
+                        && let Some(meta) = self.inner.storage.get_group_p2p_meta(group_id)?
+                    {
+                        let requires_approval = policy == GroupJoinPolicy::ApprovalRequired;
+                        let new_ticket = GroupInviteTicket {
+                            group_id: updated_conv.id.clone(),
+                            title: updated_conv.title.clone(),
+                            topic_hex: if requires_approval {
+                                String::new()
+                            } else {
+                                meta.topic_hex.clone()
+                            },
+                            bootstrap_peers: meta.bootstrap_peers.clone(),
+                            requires_approval,
+                        }
+                        .encode()?;
+                        self.inner.storage.upsert_group_p2p_meta(&GroupP2pMeta {
+                            group_id: meta.group_id,
+                            topic_hex: meta.topic_hex,
+                            bootstrap_peers: meta.bootstrap_peers,
+                            latest_ticket: new_ticket.clone(),
+                        })?;
+                        self.emit(UiEvent::GroupTicketGenerated {
+                            group_id: group_id.to_string(),
+                            ticket: new_ticket,
+                        });
+                    }
+                }
+            }
             GovernanceAction::SetEssenceMessage { message_id, add } => {
                 self.inner
                     .storage
@@ -441,6 +506,7 @@ impl VelaCore {
             announcement: String::new(),
             avatar_blob: None,
             group_mode: GroupMode::Local,
+            join_policy: GroupJoinPolicy::Open,
             pinned: false,
             muted: false,
             unread_count: 0,
@@ -506,6 +572,7 @@ impl VelaCore {
             announcement: String::new(),
             avatar_blob: bot.avatar_blob.clone(),
             group_mode: GroupMode::Local,
+            join_policy: GroupJoinPolicy::Open,
             pinned: false,
             muted: false,
             unread_count: 0,

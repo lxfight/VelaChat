@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, MessageCircle, Settings } from 'lucide-react';
+import { Bot, MessageCircle, Settings, ShieldCheck } from 'lucide-react';
 import {
+  type AccessRequest,
   type AppSettings,
   type BotConfig,
   type BotConnectionState,
@@ -34,6 +35,7 @@ import { ChatView, type LightboxImageItem } from './components/ChatView';
 import { BotWorkbench } from './components/BotWorkbench';
 import { HistoryModal } from './components/HistoryModal';
 import { Modals, type ActiveModal } from './components/Modals';
+import { OnboardingView } from './components/OnboardingView';
 import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal';
 import { GlobalContextMenuGuard } from './components/GlobalContextMenuGuard';
 import { usePanelLayout } from './hooks/usePanelLayout';
@@ -57,9 +59,13 @@ export default function App() {
     sound_enabled: true,
     auto_check_updates: true,
     ignored_update_version: '',
+    friend_approval_required: true,
+    update_mode: 'auto_silent',
+    apply_update_on_exit: true,
   });
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
+  const [accessRequests, setAccessRequests] = useState<AccessRequest[]>([]);
   const [myContactTicket, setMyContactTicket] = useState<string | null>(null);
   const [typingByConv, setTypingByConv] = useState<
     Record<string, Record<string, { name: string; expiresAt: number }>>
@@ -133,6 +139,7 @@ export default function App() {
 
   const updater = useAppUpdater({
     ready,
+    updateMode: settings.update_mode || 'auto_silent',
     autoCheckEnabled: settings.auto_check_updates,
     ignoredVersion: settings.ignored_update_version,
     onToast: showToast,
@@ -431,6 +438,27 @@ export default function App() {
         } else if ('ContactDeleted' in ev) {
           const p = ev.ContactDeleted as { peer_id: string };
           setContacts((prev) => prev.filter((c) => c.peer_id !== p.peer_id));
+        } else if ('AccessRequestUpdated' in ev) {
+          const req = ev.AccessRequestUpdated as AccessRequest;
+          setAccessRequests((prev) => {
+            const exists = prev.some((r) => r.id === req.id);
+            const next = exists ? prev.map((r) => (r.id === req.id ? req : r)) : [req, ...prev];
+            return next.sort(
+              (a, b) =>
+                (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) ||
+                b.updated_at - a.updated_at
+            );
+          });
+          if (req.direction === 'incoming' && req.status === 'pending') {
+            showToast(
+              req.kind === 'group_join'
+                ? `${req.requester_name} 申请加入群聊「${req.target_title}」`
+                : `${req.requester_name} 申请添加您为好友`,
+              'info'
+            );
+          }
+        } else if ('AccessRequestsSynced' in ev) {
+          setAccessRequests((ev.AccessRequestsSynced as AccessRequest[]) || []);
         } else if ('TypingUpdated' in ev) {
           const p = ev.TypingUpdated as {
             conversation_id: string;
@@ -468,6 +496,7 @@ export default function App() {
       setSettings(snap.settings);
       setConversations(snap.conversations);
       setContacts(snap.contacts || []);
+      setAccessRequests(snap.access_requests || []);
       setMyContactTicket(snap.my_contact_ticket || null);
       setSelectedConvId(snap.conversations[0]?.id || null);
       setBots(snap.bots);
@@ -490,6 +519,35 @@ export default function App() {
       unlisten?.();
     };
   }, [showToast]);
+
+  const reloadSnapshot = useCallback(async () => {
+    const snap = await getSnapshot();
+    setProfile(snap.profile);
+    setSettings(snap.settings);
+    setConversations(snap.conversations);
+    setContacts(snap.contacts || []);
+    setAccessRequests(snap.access_requests || []);
+    setMyContactTicket(snap.my_contact_ticket || null);
+    setSelectedConvId((cur) => cur || snap.conversations[0]?.id || null);
+    setBots(snap.bots);
+    setMessagesByConv(snap.messages_by_conv);
+    setMembersByGroup(snap.members_by_group);
+    setAnnouncementsByGroup(snap.announcements_by_group || {});
+    setEssencesByGroup(snap.essences_by_group || {});
+    setWholeBanByGroup(snap.whole_ban_by_group || {});
+    setReactionsByMsg(snap.reactions_by_msg);
+    setGroupTickets(snap.group_tickets);
+    setBlobBytes(snap.total_blob_bytes);
+  }, []);
+
+  // Poll pending outgoing P2P group/friend requests once shortly after boot for offline recovery
+  useEffect(() => {
+    if (!ready || !profile?.profile_initialized) return;
+    const timer = window.setTimeout(() => {
+      void dispatchCommand('PollOutgoingRequests').catch(() => {});
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [ready, profile?.profile_initialized]);
 
   // Auto-expire remote typing indicators every second when active
   const hasAnyTyping = useMemo(
@@ -610,6 +668,11 @@ export default function App() {
     () => bots.some(([b, st]) => b.enabled && st.state === 'error'),
     [bots]
   );
+  const pendingIncomingRequests = useMemo(
+    () =>
+      accessRequests.filter((r) => r.direction === 'incoming' && r.status === 'pending').length,
+    [accessRequests]
+  );
 
   if (!ready || !profile) {
     return (
@@ -635,6 +698,42 @@ export default function App() {
       ? 'rgba(16, 185, 129, 0.94)'
       : 'rgba(15, 23, 42, 0.92)';
 
+  if (profile.profile_initialized === false) {
+    return (
+      <div
+        data-theme={effectiveTheme}
+        className="relative w-full h-full flex flex-col overflow-hidden"
+        style={{ background: 'var(--v-canvas)', color: 'var(--v-text)' }}
+      >
+        <Titlebar
+          closeToTray={false}
+          readyUpdateVersion={updater.readyVersion}
+          onApplyReadyUpdate={() => void updater.installNow(true, true)}
+        />
+        <OnboardingView
+          profile={profile}
+          settings={settings}
+          mediaBaseUrl={mediaBaseUrl}
+          onUpdateSettings={setSettings}
+          onReloadSnapshot={reloadSnapshot}
+          onToast={showToast}
+        />
+        {renderedToast && (
+          <div
+            onClick={() => setToast(null)}
+            className={`fixed bottom-5 left-1/2 z-50 px-4 py-2 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer ${
+              toastPresence.isExiting ? 'v-toast-exit' : 'v-toast-enter'
+            }`}
+            style={{ background: toastBg }}
+          >
+            {renderedToast.msg}
+          </div>
+        )}
+        <GlobalContextMenuGuard onToast={showToast} />
+      </div>
+    );
+  }
+
   return (
     <div
       data-theme={effectiveTheme}
@@ -645,6 +744,8 @@ export default function App() {
       <Titlebar
         closeToTray={settings.close_to_tray}
         onCloseToTrayNotice={() => showToast('已最小化到系统托盘')}
+        readyUpdateVersion={updater.readyVersion}
+        onApplyReadyUpdate={() => setActiveModal({ kind: 'settings', tab: 'about' })}
       />
 
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -715,6 +816,30 @@ export default function App() {
                     title="有已启用的 OneBot 端点连接异常"
                     className="v-rxn-pill absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-500"
                   />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveModal({
+                    kind: 'contacts',
+                    tab: pendingIncomingRequests > 0 ? 'requests' : 'contacts',
+                  })
+                }
+                title={
+                  pendingIncomingRequests > 0
+                    ? `联系人与验证中心（${pendingIncomingRequests} 条待审批）`
+                    : '联系人与验证中心'
+                }
+                className="v-pressable relative w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer hover:bg-black/5"
+                style={{ color: 'var(--v-text-sec)' }}
+              >
+                <ShieldCheck size={19} />
+                {pendingIncomingRequests > 0 && (
+                  <span className="v-rxn-pill absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-semibold flex items-center justify-center">
+                    {pendingIncomingRequests > 99 ? '99+' : pendingIncomingRequests}
+                  </span>
                 )}
               </button>
             </div>
@@ -869,6 +994,7 @@ export default function App() {
             currentAnnouncements={currentConv ? announcementsByGroup[currentConv.id] || [] : []}
             myGroupRole={currentMyGroupRole}
             contacts={contacts}
+            accessRequests={accessRequests}
             myContactTicket={myContactTicket}
             bots={bots}
             groupTickets={groupTickets}

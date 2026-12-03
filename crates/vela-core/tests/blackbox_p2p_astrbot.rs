@@ -114,7 +114,17 @@ async fn blackbox_p2p_two_nodes_catchup_and_astrbot_roundtrip() {
     .await
     .expect("Node A bot should connect");
 
-    // Upgrade group to P2P and export invite ticket.
+    // Upgrade group to P2P, switch to Open join policy for direct-ticket catch-up test, and export ticket.
+    let _ = node_a.upgrade_group_to_p2p(&group.id).await.unwrap();
+    node_a
+        .apply_governance(
+            &group.id,
+            vela_protocol::GovernanceAction::SetJoinPolicy {
+                policy: vela_protocol::GroupJoinPolicy::Open,
+            },
+        )
+        .await
+        .unwrap();
     let ticket = node_a.upgrade_group_to_p2p(&group.id).await.unwrap();
     assert!(ticket.starts_with("vela1:"));
 

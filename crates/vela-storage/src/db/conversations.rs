@@ -1,5 +1,5 @@
 use rusqlite::{OptionalExtension, params};
-use vela_protocol::Conversation;
+use vela_protocol::{Conversation, GroupJoinPolicy};
 
 use super::{
     GroupP2pMeta, Storage, StorageError, enum_to_str, row_to_conversation, row_to_p2p_meta,
@@ -10,14 +10,15 @@ impl Storage {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO conversations
-                 (id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted, unread_count, has_mention, last_message_preview, last_message_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 (id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted, unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     description = excluded.description,
                     announcement = excluded.announcement,
                     avatar_blob = COALESCE(excluded.avatar_blob, conversations.avatar_blob),
                     group_mode = excluded.group_mode,
+                    join_policy = excluded.join_policy,
                     pinned = excluded.pinned,
                     muted = excluded.muted,
                     unread_count = excluded.unread_count,
@@ -40,9 +41,33 @@ impl Storage {
                     conv.last_message_preview,
                     conv.last_message_at,
                     conv.created_at,
+                    enum_to_str(&conv.join_policy)?,
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn set_group_join_policy(
+        &self,
+        group_id: &str,
+        policy: GroupJoinPolicy,
+    ) -> Result<Option<Conversation>, StorageError> {
+        let policy_s = enum_to_str(&policy)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET join_policy = ?1 WHERE id = ?2",
+                params![policy_s, group_id],
+            )?;
+            conn.query_row(
+                "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
+                 FROM conversations WHERE id = ?1",
+                params![group_id],
+                row_to_conversation,
+            )
+            .optional()
+            .map_err(StorageError::from)
         })
     }
 
@@ -50,7 +75,7 @@ impl Storage {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                  FROM conversations WHERE id = ?1",
                 params![id],
                 row_to_conversation,
@@ -67,7 +92,7 @@ impl Storage {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                  FROM conversations WHERE numeric_id = ?1",
                 params![numeric_id],
                 row_to_conversation,
@@ -81,7 +106,7 @@ impl Storage {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                  FROM conversations
                  ORDER BY pinned DESC, last_message_at DESC, created_at DESC",
             )?;
@@ -102,7 +127,7 @@ impl Storage {
             )?;
             conn.query_row(
                 "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                  FROM conversations WHERE id = ?1",
                 params![id],
                 row_to_conversation,
@@ -210,7 +235,7 @@ impl Storage {
             }
             conn.query_row(
                 "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                  FROM conversations WHERE id = ?1",
                 params![conv_id],
                 row_to_conversation,
@@ -256,7 +281,7 @@ impl Storage {
             }
             conn.query_row(
                 "SELECT id, numeric_id, kind, title, description, announcement, avatar_blob, group_mode, pinned, muted,
-                        unread_count, has_mention, last_message_preview, last_message_at, created_at
+                        unread_count, has_mention, last_message_preview, last_message_at, created_at, join_policy
                  FROM conversations WHERE id = ?1",
                 params![group_id],
                 row_to_conversation,

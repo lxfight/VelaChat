@@ -4,8 +4,8 @@ use serde_json::json;
 use tokio::sync::broadcast;
 use vela_protocol::{
     ChatMessage, Contact, ContactInviteTicket, Conversation, ConversationKind, GovernanceAction,
-    GroupInviteTicket, GroupMember, GroupMode, MemberRole, MessageSegment, MessageStatus,
-    SenderKind, UiEvent, WireEnvelope,
+    GroupInviteTicket, GroupJoinPolicy, GroupMember, GroupMode, MemberRole, MessageSegment,
+    MessageStatus, SenderKind, UiEvent, WireEnvelope,
 };
 use vela_storage::GroupP2pMeta;
 use vela_transport::HistorySyncResult;
@@ -30,6 +30,7 @@ impl VelaCore {
             .ok_or_else(|| anyhow!("current transport does not support P2P"))?;
 
         let existing_meta = self.inner.storage.get_group_p2p_meta(group_id)?;
+        let is_initial_upgrade = existing_meta.is_none();
         let topic_bytes = match &existing_meta {
             Some(m) => {
                 let raw = hex::decode(&m.topic_hex)?;
@@ -52,11 +53,21 @@ impl VelaCore {
             .join_p2p_group(group_id, topic_bytes, bootstrap_peers.clone())
             .await?;
 
+        if is_initial_upgrade {
+            conv.join_policy = GroupJoinPolicy::ApprovalRequired;
+        }
+        let requires_approval = conv.join_policy == GroupJoinPolicy::ApprovalRequired;
+
         let ticket_obj = GroupInviteTicket {
             group_id: conv.id.clone(),
             title: conv.title.clone(),
-            topic_hex: topic_hex.clone(),
+            topic_hex: if requires_approval {
+                String::new()
+            } else {
+                topic_hex.clone()
+            },
             bootstrap_peers: bootstrap_peers.clone(),
+            requires_approval,
         };
         let ticket = ticket_obj.encode()?;
 
@@ -81,6 +92,9 @@ impl VelaCore {
     /// and announces this node's presence to the group.
     pub async fn join_group_by_ticket(&self, ticket_str: &str) -> Result<Conversation> {
         let ticket = GroupInviteTicket::decode(ticket_str)?;
+        if ticket.requires_approval {
+            return Err(anyhow!("该群聊已开启入群审批，请通过入群申请加入"));
+        }
         let topic_bytes = ticket.topic_bytes()?;
         let now = Utc::now().timestamp_millis();
 
@@ -104,6 +118,7 @@ impl VelaCore {
                     announcement: String::new(),
                     avatar_blob: None,
                     group_mode: GroupMode::P2p,
+                    join_policy: GroupJoinPolicy::Open,
                     pinned: false,
                     muted: false,
                     unread_count: 0,
@@ -364,6 +379,7 @@ impl VelaCore {
                     announcement: String::new(),
                     avatar_blob: contact.avatar_blob.clone(),
                     group_mode: GroupMode::P2p,
+                    join_policy: GroupJoinPolicy::Open,
                     pinned: false,
                     muted: false,
                     unread_count: 0,
@@ -520,6 +536,58 @@ impl VelaCore {
                 };
                 match packet.envelope {
                     WireEnvelope::Message(mut msg) => {
+                        // Enforce P2P membership & friend-verification boundaries against unauthorized peers.
+                        if let Ok(Some(conv)) =
+                            core.inner.storage.get_conversation(&msg.conversation_id)
+                        {
+                            if conv.kind == ConversationKind::Group
+                                && conv.join_policy == GroupJoinPolicy::ApprovalRequired
+                                && msg.sender_kind == SenderKind::Human
+                            {
+                                let is_member = core
+                                    .inner
+                                    .storage
+                                    .list_group_members(&conv.id)
+                                    .map(|ms| {
+                                        ms.iter()
+                                            .any(|m| m.user_id.eq_ignore_ascii_case(&msg.sender_id))
+                                    })
+                                    .unwrap_or(false);
+                                if !is_member {
+                                    tracing::warn!(
+                                        group_id = %msg.conversation_id,
+                                        sender = %msg.sender_id,
+                                        "dropped P2P message from unapproved peer"
+                                    );
+                                    continue;
+                                }
+                            } else if conv.kind == ConversationKind::Private
+                                && conv.id.starts_with("peer-")
+                                && core
+                                    .inner
+                                    .storage
+                                    .load_settings()
+                                    .map(|s| s.friend_approval_required)
+                                    .unwrap_or(true)
+                            {
+                                let is_contact = core
+                                    .inner
+                                    .storage
+                                    .get_contact(&msg.sender_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_some();
+                                if !is_contact {
+                                    tracing::warn!(
+                                        conv_id = %msg.conversation_id,
+                                        sender = %msg.sender_id,
+                                        "dropped unsolicited P2P DM from non-contact"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
                         // Enforce group moderation (drop messages from kicked or currently muted members).
                         if let Ok(Some(mod_state)) = core
                             .inner

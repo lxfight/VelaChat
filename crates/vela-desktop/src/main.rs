@@ -11,7 +11,10 @@ use std::sync::{Arc, RwLock};
 use tauri::{Emitter, Manager, WindowEvent};
 use tracing_subscriber::EnvFilter;
 use vela_core::{CoreConfig, VelaCore};
-use vela_protocol::{MessageSegment, MessageStatus, UiEvent};
+use vela_protocol::{
+    AccessRequestDirection, AccessRequestKind, AccessRequestStatus, MessageSegment, MessageStatus,
+    UiEvent, UpdateMode,
+};
 
 use crate::commands::AppState;
 use crate::platform::{
@@ -51,6 +54,7 @@ fn main() {
         updater: updater::UpdaterState::default(),
     });
     let state_for_close = Arc::clone(&state);
+    let state_for_exit = Arc::clone(&state);
     let tray_slot: Arc<RwLock<Option<Arc<TrayController>>>> = Arc::new(RwLock::new(None));
     let tray_slot_setup = Arc::clone(&tray_slot);
     let tray_slot_win = Arc::clone(&tray_slot);
@@ -82,6 +86,7 @@ fn main() {
             commands::test_notification,
             commands::sync_window_theme,
             commands::get_app_info,
+            commands::get_pending_update,
             commands::check_for_updates,
             commands::download_update,
             commands::cancel_update_download,
@@ -186,7 +191,27 @@ fn main() {
                                         &format!("{sender_name} 拍了拍 {target_name}"),
                                         Some(conversation_id.clone()),
                                     );
-                                }
+                                } else if let UiEvent::AccessRequestUpdated(ref req) = ev
+                                && req.direction == AccessRequestDirection::Incoming
+                                && req.status == AccessRequestStatus::Pending
+                                && notify::should_notify(&handle, &core_ev, None)
+                            {
+                                let body = match req.kind {
+                                    AccessRequestKind::GroupJoin => format!(
+                                        "{} 申请加入群聊「{}」",
+                                        req.requester_name, req.target_title
+                                    ),
+                                    AccessRequestKind::Friend => {
+                                        format!("{} 申请添加您为好友", req.requester_name)
+                                    }
+                                };
+                                notify::show_clickable_notification(
+                                    handle.clone(),
+                                    "VelaChat 验证申请",
+                                    &body,
+                                    None,
+                                );
+                            }
                             if should_refresh_tray
                                 && let Some(ref ctrl) = tray_ctrl {
                                     ctrl.refresh(&handle, &core_ev);
@@ -228,6 +253,10 @@ fn main() {
         .expect("error while building VelaChat Tauri application")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
+                let saved = state_for_exit.core.load_settings().unwrap_or_default();
+                if saved.update_mode == UpdateMode::AutoSilent && saved.apply_update_on_exit {
+                    state_for_exit.updater.apply_pending_on_exit();
+                }
                 tauri::async_runtime::block_on(async {
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(2),

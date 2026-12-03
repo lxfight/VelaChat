@@ -72,6 +72,8 @@ pub struct UserProfile {
     pub avatar_blob: Option<String>,
     pub kind: SenderKind,
     pub online: bool,
+    #[serde(default = "default_true")]
+    pub profile_initialized: bool,
 }
 
 /// Explicit tri-state avatar update patch avoiding sentinel empty-string ambiguity.
@@ -147,6 +149,64 @@ impl ActorProfileSync {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupJoinPolicy {
+    #[default]
+    Open,
+    ApprovalRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessRequestKind {
+    GroupJoin,
+    Friend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessRequestDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessRequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRequest {
+    pub id: String,
+    pub kind: AccessRequestKind,
+    pub direction: AccessRequestDirection,
+    pub target_id: String,
+    pub target_title: String,
+    pub requester_id: String,
+    pub requester_numeric_id: i64,
+    pub requester_name: String,
+    #[serde(default)]
+    pub requester_bio: String,
+    #[serde(default)]
+    pub requester_avatar: Option<String>,
+    pub requester_peer_addr: String,
+    #[serde(default)]
+    pub reason: String,
+    pub status: AccessRequestStatus,
+    #[serde(default)]
+    pub reject_reason: String,
+    #[serde(default)]
+    pub responder_peer_addrs: Vec<String>,
+    #[serde(default)]
+    pub granted_topic_hex: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
@@ -159,6 +219,8 @@ pub struct Conversation {
     #[serde(default)]
     pub avatar_blob: Option<String>,
     pub group_mode: GroupMode,
+    #[serde(default)]
+    pub join_policy: GroupJoinPolicy,
     pub pinned: bool,
     pub muted: bool,
     pub unread_count: u32,
@@ -240,6 +302,8 @@ pub struct GroupSyncGovernance {
     pub essence_message_ids: Vec<String>,
     #[serde(default)]
     pub whole_banned: bool,
+    #[serde(default)]
+    pub join_policy: Option<GroupJoinPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +325,15 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    #[default]
+    AutoSilent,
+    NotifyOnly,
+    Manual,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme_mode: String,
@@ -278,6 +351,12 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub ignored_update_version: String,
+    #[serde(default = "default_true")]
+    pub friend_approval_required: bool,
+    #[serde(default)]
+    pub update_mode: UpdateMode,
+    #[serde(default = "default_true")]
+    pub apply_update_on_exit: bool,
 }
 
 impl Default for AppSettings {
@@ -293,6 +372,9 @@ impl Default for AppSettings {
             sound_enabled: true,
             auto_check_updates: true,
             ignored_update_version: String::new(),
+            friend_approval_required: true,
+            update_mode: UpdateMode::AutoSilent,
+            apply_update_on_exit: true,
         }
     }
 }

@@ -71,6 +71,16 @@ async fn blackbox_phase3_http_ws_governance_search_and_ops() {
         .create_group("Phase3 治理测试群".into(), vec![])
         .await
         .unwrap();
+    let _ = node_a.upgrade_group_to_p2p(&group.id).await.unwrap();
+    node_a
+        .apply_governance(
+            &group.id,
+            GovernanceAction::SetJoinPolicy {
+                policy: vela_protocol::GroupJoinPolicy::Open,
+            },
+        )
+        .await
+        .unwrap();
     let ticket = node_a.upgrade_group_to_p2p(&group.id).await.unwrap();
 
     let (st1, send_resp) = http_post_json(

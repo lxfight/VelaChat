@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   GroupMember,
   InitialSnapshotDto,
+  PendingUpdateManifest,
   UpdateCheckResult,
   UpdateDownloadProgress,
   UserProfile,
@@ -17,7 +18,7 @@ export async function getSnapshot(): Promise<InitialSnapshotDto> {
   return invoke<InitialSnapshotDto>('get_snapshot');
 }
 
-export async function dispatchCommand(cmd: Record<string, unknown>): Promise<void> {
+export async function dispatchCommand(cmd: Record<string, unknown> | string): Promise<void> {
   return invoke('dispatch_command', { cmd });
 }
 
@@ -131,6 +132,10 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   return invoke<AppInfoDto>('get_app_info');
 }
 
+export async function getPendingUpdate(): Promise<PendingUpdateManifest | null> {
+  return invoke<PendingUpdateManifest | null>('get_pending_update');
+}
+
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>('check_for_updates');
 }
@@ -139,11 +144,19 @@ export async function downloadUpdate(params: {
   downloadUrl: string;
   assetName: string;
   expectedSha256?: string | null;
+  version?: string | null;
+  releaseName?: string | null;
+  releaseNotes?: string | null;
+  releaseUrl?: string | null;
 }): Promise<string> {
   return invoke<string>('download_update', {
     downloadUrl: params.downloadUrl,
     assetName: params.assetName,
     expectedSha256: params.expectedSha256 ?? null,
+    version: params.version ?? null,
+    releaseName: params.releaseName ?? null,
+    releaseNotes: params.releaseNotes ?? null,
+    releaseUrl: params.releaseUrl ?? null,
   });
 }
 
@@ -151,9 +164,15 @@ export async function cancelUpdateDownload(): Promise<void> {
   await invoke('cancel_update_download');
 }
 
-export async function installDownloadedUpdate(downloadedPath?: string | null): Promise<void> {
+export async function installDownloadedUpdate(params?: {
+  downloadedPath?: string | null;
+  silent?: boolean;
+  relaunch?: boolean;
+}): Promise<void> {
   await invoke('install_downloaded_update', {
-    downloadedPath: downloadedPath ?? null,
+    downloadedPath: params?.downloadedPath ?? null,
+    silent: params?.silent ?? true,
+    relaunch: params?.relaunch ?? true,
   });
 }
 

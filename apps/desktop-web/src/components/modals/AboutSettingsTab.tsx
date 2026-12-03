@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { AppSettings } from '../../types';
+import type { AppSettings, UpdateMode } from '../../types';
 import type { AppUpdaterController } from '../../hooks/useAppUpdater';
 import { openExternalUrl } from '../../api';
 import appIcon from '../../assets/app-icon.png';
@@ -41,10 +41,34 @@ export function AboutSettingsTab({
   onToast,
 }: AboutSettingsTabProps) {
   const [notesExpanded, setNotesExpanded] = useState(true);
-  const { appInfo, checking, downloading, result, progress, downloadedPath, error } = updater;
-  const isIgnored = Boolean(
-    result?.has_update && result.latest_version === settings.ignored_update_version
-  );
+  const {
+    appInfo,
+    checking,
+    downloading,
+    silentDownloading,
+    result,
+    pendingManifest,
+    progress,
+    downloadedPath,
+    readyVersion,
+    error,
+  } = updater;
+
+  const activeVersion = result?.has_update ? result.latest_version : readyVersion;
+  const isIgnored = Boolean(activeVersion && activeVersion === settings.ignored_update_version);
+  const effectiveReleaseName =
+    result?.release_name || pendingManifest?.release_name || (activeVersion ? `VelaChat v${activeVersion}` : '');
+  const effectiveReleaseNotes = result?.release_notes || pendingManifest?.release_notes || '';
+  const effectiveReleaseUrl = result?.release_url || pendingManifest?.release_url || appInfo.releases_url;
+  const effectiveAssetName = result?.asset_name || pendingManifest?.asset_name || null;
+  const effectiveSha256 = result?.sha256 || pendingManifest?.sha256 || null;
+
+  const handleModeChange = (mode: UpdateMode) => {
+    onSaveSettings({
+      update_mode: mode,
+      auto_check_updates: mode !== 'manual',
+    });
+  };
 
   return (
     <div className="space-y-3.5">
@@ -91,18 +115,29 @@ export function AboutSettingsTab({
           <div>
             <div className="font-medium flex items-center gap-1.5" style={{ color: 'var(--v-text)' }}>
               软件更新
-              {result?.has_update && !isIgnored && (
+              {readyVersion && !isIgnored ? (
+                <span
+                  className="px-1.5 py-0.5 rounded text-[10px] font-medium text-white"
+                  style={{ background: '#10b981' }}
+                >
+                  v{readyVersion} 已就绪
+                </span>
+              ) : activeVersion && !isIgnored ? (
                 <span
                   className="px-1.5 py-0.5 rounded text-[10px] font-medium text-white"
                   style={{ background: 'var(--v-accent)' }}
                 >
-                  新版本 v{result.latest_version}
+                  新版本 v{activeVersion}
                 </span>
-              )}
+              ) : null}
             </div>
             <div className="text-[11px] mt-0.5" style={{ color: 'var(--v-text-muted)' }}>
               {checking
                 ? '正在连接 GitHub Releases 检查最新版本...'
+                : silentDownloading
+                ? `正在后台静默下载 v${activeVersion} 并执行完整性校验...`
+                : readyVersion
+                ? `v${readyVersion} 已在后台完成下载与 SHA-256 校验，可随时静默重启更新`
                 : result?.has_update
                 ? `检测到新版本 v${result.latest_version}${
                     formatPublishedDate(result.published_at)
@@ -111,7 +146,7 @@ export function AboutSettingsTab({
                   }`
                 : result
                 ? `当前已是最新版本（v${result.current_version}）`
-                : '通过 GitHub Releases 获取安全稳定的桌面端更新'}
+                : '通过 GitHub Releases 自动获取经过 SHA-256 校验的桌面更新'}
             </div>
           </div>
 
@@ -136,34 +171,38 @@ export function AboutSettingsTab({
           </div>
         )}
 
-        {result?.has_update && (
+        {activeVersion && (
           <div
             className="p-3 rounded-xl space-y-2.5"
             style={{ background: 'var(--v-surface)', border: '1px solid var(--v-border-subtle)' }}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="font-medium text-xs" style={{ color: 'var(--v-text)' }}>
-                {result.release_name}
+                {effectiveReleaseName}
               </div>
-              {result.asset_name && (
+              {effectiveAssetName && (
                 <span className="text-[10.5px] font-mono" style={{ color: 'var(--v-text-muted)' }}>
-                  {result.asset_name}
-                  {result.asset_size ? ` (${formatBytes(result.asset_size)})` : ''}
+                  {effectiveAssetName}
+                  {result?.asset_size ? ` (${formatBytes(result.asset_size)})` : ''}
                 </span>
               )}
             </div>
 
-            {result.sha256 && (
+            {effectiveSha256 && (
               <div
                 className="flex items-center gap-1.5 text-[10.5px]"
                 style={{ color: 'var(--v-text-muted)' }}
               >
                 <ShieldCheck size={12} style={{ color: '#10b981' }} />
-                <span>下载完成后将自动执行 SHA-256 完整性校验</span>
+                <span>
+                  {downloadedPath
+                    ? '已完成 SHA-256 完整性校验，安装前将自动执行二次复核'
+                    : '下载完成后将自动执行 SHA-256 完整性校验'}
+                </span>
               </div>
             )}
 
-            {result.release_notes && (
+            {effectiveReleaseNotes && (
               <div>
                 <button
                   type="button"
@@ -176,16 +215,15 @@ export function AboutSettingsTab({
                 </button>
                 {notesExpanded && (
                   <div
-                    className="max-h-32 overflow-y-auto p-2.5 rounded-lg text-[11px] whitespace-pre-wrap leading-relaxed select-text"
+                    className="max-h-28 overflow-y-auto p-2.5 rounded-lg text-[11px] whitespace-pre-wrap leading-relaxed select-text"
                     style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
                   >
-                    {result.release_notes}
+                    {effectiveReleaseNotes}
                   </div>
                 )}
               </div>
             )}
 
-            {/* Download Progress */}
             {downloading && progress && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[10.5px]" style={{ color: 'var(--v-text-muted)' }}>
@@ -210,19 +248,29 @@ export function AboutSettingsTab({
               </div>
             )}
 
-            {/* Ready / Action Buttons */}
             <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 {downloadedPath ? (
-                  <button
-                    type="button"
-                    onClick={() => void updater.installNow()}
-                    className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
-                    style={{ background: '#10b981' }}
-                  >
-                    <CheckCircle2 size={12} />
-                    立即安装并重启
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void updater.installNow(true, true)}
+                      className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                      style={{ background: '#10b981' }}
+                    >
+                      <CheckCircle2 size={12} />
+                      静默安装并重启
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void updater.installNow(false, true)}
+                      className="px-2.5 py-1.5 rounded-lg text-[11px] cursor-pointer"
+                      style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
+                      title="打开常规安装向导手动安装"
+                    >
+                      向导安装
+                    </button>
+                  </>
                 ) : downloading ? (
                   <button
                     type="button"
@@ -233,10 +281,10 @@ export function AboutSettingsTab({
                     <X size={12} />
                     取消下载
                   </button>
-                ) : result.download_url ? (
+                ) : result?.download_url ? (
                   <button
                     type="button"
-                    onClick={() => void updater.startDownload()}
+                    onClick={() => void updater.startDownload(false)}
                     className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
                     style={{ background: 'var(--v-accent)' }}
                   >
@@ -247,7 +295,7 @@ export function AboutSettingsTab({
 
                 <button
                   type="button"
-                  onClick={() => void openExternalUrl(result.release_url)}
+                  onClick={() => void openExternalUrl(effectiveReleaseUrl)}
                   className="px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1 cursor-pointer"
                   style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
                 >
@@ -260,7 +308,7 @@ export function AboutSettingsTab({
                 <button
                   type="button"
                   onClick={() => {
-                    const nextIgnored = isIgnored ? '' : result.latest_version;
+                    const nextIgnored = isIgnored ? '' : activeVersion;
                     onSaveSettings({ ignored_update_version: nextIgnored });
                     onToast(
                       nextIgnored ? `已忽略 v${nextIgnored} 更新提醒` : '已恢复该版本的更新提醒',
@@ -277,24 +325,54 @@ export function AboutSettingsTab({
           </div>
         )}
 
+        {/* Update Mode Selector */}
         <div
-          className="pt-2.5 flex items-center justify-between gap-2"
+          className="pt-2.5 space-y-2.5"
           style={{ borderTop: '1px solid var(--v-border-subtle)' }}
         >
           <div>
-            <div className="font-medium">启动时自动检查更新</div>
-            <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
-              应用启动后在后台静默检查新版本，不打断当前工作
+            <div className="font-medium mb-1.5">自动更新策略</div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {([
+                ['auto_silent', '静默自动更新'],
+                ['notify_only', '仅检查提醒'],
+                ['manual', '仅手动检查'],
+              ] as const).map(([m, lbl]) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => handleModeChange(m)}
+                  className="py-1.5 px-2 rounded-lg text-[11px] border cursor-pointer transition"
+                  style={{
+                    background: settings.update_mode === m ? 'var(--v-accent-soft)' : 'var(--v-surface)',
+                    borderColor: settings.update_mode === m ? 'var(--v-accent)' : 'transparent',
+                    color: settings.update_mode === m ? 'var(--v-accent-text)' : 'var(--v-text-sec)',
+                  }}
+                >
+                  {lbl}
+                </button>
+              ))}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => onSaveSettings({ auto_check_updates: !settings.auto_check_updates })}
-            className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer shrink-0"
-            style={{ background: settings.auto_check_updates ? 'var(--v-accent)' : '#71717a' }}
-          >
-            {settings.auto_check_updates ? '已开启' : '已关闭'}
-          </button>
+
+          {settings.update_mode === 'auto_silent' && (
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <div>
+                <div className="font-medium">退出应用时自动静默应用更新</div>
+                <div className="text-[11px]" style={{ color: 'var(--v-text-muted)' }}>
+                  更新包已在后台校验就绪时，退出 VelaChat 自动无感完成覆盖安装
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onSaveSettings({ apply_update_on_exit: !settings.apply_update_on_exit })}
+                className="px-3 py-1 rounded-full text-[11px] text-white cursor-pointer shrink-0"
+                style={{ background: settings.apply_update_on_exit ? 'var(--v-accent)' : '#71717a' }}
+              >
+                {settings.apply_update_on_exit ? '已开启' : '已关闭'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

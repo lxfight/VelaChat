@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::bot::{BotConfig, BotConnectionState, OneBotServerConfig, ProtocolLogEntry};
 use crate::model::{
-    AppSettings, ChatMessage, Contact, Conversation, GroupAnnouncement, GroupMember, MemberRole,
-    MessageReaction, MessageSegment, MessageStatus, UserPresence, UserProfile,
+    AccessRequest, AppSettings, ChatMessage, Contact, Conversation, GroupAnnouncement,
+    GroupJoinPolicy, GroupMember, MemberRole, MessageReaction, MessageSegment, MessageStatus,
+    UserPresence, UserProfile,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +38,9 @@ pub enum GovernanceAction {
     },
     SetWholeBan {
         enabled: bool,
+    },
+    SetJoinPolicy {
+        policy: GroupJoinPolicy,
     },
     SetEssenceMessage {
         message_id: String,
@@ -119,6 +123,15 @@ pub enum AppCommand {
         presence: UserPresence,
         avatar_blob: Option<String>,
     },
+    CompleteOnboarding {
+        nickname: String,
+        #[serde(default)]
+        bio: String,
+        #[serde(default)]
+        avatar_blob: Option<String>,
+        #[serde(default)]
+        create_starter_group: bool,
+    },
     ImportBlobFile {
         conversation_id: String,
         path: String,
@@ -128,6 +141,11 @@ pub enum AppCommand {
     },
     JoinGroupByTicket {
         ticket: String,
+    },
+    RequestJoinGroupByTicket {
+        ticket: String,
+        #[serde(default)]
+        reason: String,
     },
     SyncGroupHistory {
         group_id: String,
@@ -163,6 +181,18 @@ pub enum AppCommand {
     AddContactByTicket {
         ticket: String,
     },
+    RequestContactByTicket {
+        ticket: String,
+        #[serde(default)]
+        reason: String,
+    },
+    ReviewAccessRequest {
+        request_id: String,
+        approve: bool,
+        #[serde(default)]
+        reject_reason: String,
+    },
+    PollOutgoingRequests,
     OpenContactChat {
         peer_id: String,
     },
@@ -230,6 +260,8 @@ pub enum UiEvent {
     ContactDeleted {
         peer_id: String,
     },
+    AccessRequestUpdated(AccessRequest),
+    AccessRequestsSynced(Vec<AccessRequest>),
     GroupMembersUpdated {
         group_id: String,
         members: Vec<GroupMember>,

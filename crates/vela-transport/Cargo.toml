@@ -20,3 +20,4 @@ futures-util.workspace = true
 rand.workspace = true
 iroh.workspace = true
 iroh-gossip.workspace = true
+chrono.workspace = true
