@@ -189,6 +189,7 @@ export interface AppSettings {
   friend_approval_required: boolean;
   update_mode: UpdateMode;
   apply_update_on_exit: boolean;
+  accepted_terms_version: string;
 }
 
 export interface PendingUpdateManifest {

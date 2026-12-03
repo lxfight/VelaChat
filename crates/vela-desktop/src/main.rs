@@ -92,6 +92,7 @@ fn main() {
             commands::cancel_update_download,
             commands::install_downloaded_update,
             commands::open_external_url,
+            commands::exit_app,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -227,12 +228,15 @@ fn main() {
         })
         .on_window_event(move |window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                let close_to_tray = state_for_close
+                let saved = state_for_close
                     .core
                     .load_settings()
-                    .map(|s| s.close_to_tray)
-                    .unwrap_or(true);
-                if close_to_tray {
+                    .unwrap_or_default();
+                let initialized = state_for_close.core.profile().profile_initialized;
+                let allow_hide_to_tray = saved.close_to_tray
+                    && !saved.accepted_terms_version.trim().is_empty()
+                    && initialized;
+                if allow_hide_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
                     if let Ok(guard) = tray_slot_win.read()

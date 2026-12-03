@@ -6423,7 +6423,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vela-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6449,7 +6449,7 @@ dependencies = [
 
 [[package]]
 name = "vela-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6472,7 +6472,7 @@ dependencies = [
 
 [[package]]
 name = "vela-headless"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -6486,7 +6486,7 @@ dependencies = [
 
 [[package]]
 name = "vela-onebot"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6505,7 +6505,7 @@ dependencies = [
 
 [[package]]
 name = "vela-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -6519,7 +6519,7 @@ dependencies = [
 
 [[package]]
 name = "vela-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -6532,7 +6532,7 @@ dependencies = [
 
 [[package]]
 name = "vela-transport"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "blake3",

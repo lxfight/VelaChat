@@ -36,6 +36,8 @@ import { BotWorkbench } from './components/BotWorkbench';
 import { HistoryModal } from './components/HistoryModal';
 import { Modals, type ActiveModal } from './components/Modals';
 import { OnboardingView } from './components/OnboardingView';
+import { TermsConsentView } from './components/TermsConsentView';
+import { CURRENT_TERMS_VERSION } from './constants/terms';
 import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal';
 import { GlobalContextMenuGuard } from './components/GlobalContextMenuGuard';
 import { usePanelLayout } from './hooks/usePanelLayout';
@@ -62,6 +64,7 @@ export default function App() {
     friend_approval_required: true,
     update_mode: 'auto_silent',
     apply_update_on_exit: true,
+    accepted_terms_version: '',
   });
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -697,6 +700,37 @@ export default function App() {
       : renderedToast?.type === 'success'
       ? 'rgba(16, 185, 129, 0.94)'
       : 'rgba(15, 23, 42, 0.92)';
+
+  if ((settings.accepted_terms_version || '') !== CURRENT_TERMS_VERSION) {
+    return (
+      <div
+        data-theme={effectiveTheme}
+        className="relative w-full h-full flex flex-col overflow-hidden"
+        style={{ background: 'var(--v-canvas)', color: 'var(--v-text)' }}
+      >
+        <Titlebar closeToTray={false} />
+        <TermsConsentView
+          onAccept={async () => {
+            const next = { ...settings, accepted_terms_version: CURRENT_TERMS_VERSION };
+            setSettings(next);
+            await dispatchCommand({ SaveSettings: next });
+          }}
+        />
+        {renderedToast && (
+          <div
+            onClick={() => setToast(null)}
+            className={`fixed bottom-5 left-1/2 z-50 px-4 py-2 rounded-full text-xs font-medium text-white shadow-lg cursor-pointer ${
+              toastPresence.isExiting ? 'v-toast-exit' : 'v-toast-enter'
+            }`}
+            style={{ background: toastBg }}
+          >
+            {renderedToast.msg}
+          </div>
+        )}
+        <GlobalContextMenuGuard onToast={showToast} />
+      </div>
+    );
+  }
 
   if (profile.profile_initialized === false) {
     return (

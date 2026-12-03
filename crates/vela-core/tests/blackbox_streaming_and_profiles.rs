@@ -306,6 +306,7 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
     assert!(legacy_parsed.friend_approval_required);
     assert_eq!(legacy_parsed.update_mode, vela_protocol::UpdateMode::AutoSilent);
     assert!(legacy_parsed.apply_update_on_exit);
+    assert_eq!(legacy_parsed.accepted_terms_version, "");
 
     let settings = AppSettings {
         theme_mode: "dark".into(),
@@ -321,6 +322,7 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
         friend_approval_required: false,
         update_mode: vela_protocol::UpdateMode::NotifyOnly,
         apply_update_on_exit: false,
+        accepted_terms_version: "1.0".into(),
     };
     core.save_settings(settings.clone()).unwrap();
     core.shutdown().await;

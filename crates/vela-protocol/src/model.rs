@@ -357,6 +357,8 @@ pub struct AppSettings {
     pub update_mode: UpdateMode,
     #[serde(default = "default_true")]
     pub apply_update_on_exit: bool,
+    #[serde(default)]
+    pub accepted_terms_version: String,
 }
 
 impl Default for AppSettings {
@@ -375,6 +377,7 @@ impl Default for AppSettings {
             friend_approval_required: true,
             update_mode: UpdateMode::AutoSilent,
             apply_update_on_exit: true,
+            accepted_terms_version: String::new(),
         }
     }
 }

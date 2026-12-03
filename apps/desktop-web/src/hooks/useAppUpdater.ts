@@ -36,7 +36,7 @@ export interface AppUpdaterController {
 }
 
 const DEFAULT_APP_INFO: AppInfoDto = {
-  version: '0.1.1',
+  version: '0.1.2',
   os: 'windows',
   arch: 'x86_64',
   repo_url: 'https://github.com/lxfight/VelaChat',

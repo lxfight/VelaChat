@@ -484,3 +484,8 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .open_url(trimmed, None::<&str>)
         .map_err(|e| format!("打开外部链接失败: {e}"))
 }
+
+#[tauri::command]
+pub fn exit_app(app: AppHandle) {
+    app.exit(0);
+}

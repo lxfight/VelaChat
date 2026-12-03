@@ -12,6 +12,7 @@ import {
 import type { AppSettings, UpdateMode } from '../../types';
 import type { AppUpdaterController } from '../../hooks/useAppUpdater';
 import { openExternalUrl } from '../../api';
+import { CURRENT_TERMS_VERSION, TERMS_INTRO, TERMS_SECTIONS } from '../../constants/terms';
 import appIcon from '../../assets/app-icon.png';
 
 interface AboutSettingsTabProps {
@@ -41,6 +42,7 @@ export function AboutSettingsTab({
   onToast,
 }: AboutSettingsTabProps) {
   const [notesExpanded, setNotesExpanded] = useState(true);
+  const [termsExpanded, setTermsExpanded] = useState(false);
   const {
     appInfo,
     checking,
@@ -381,12 +383,53 @@ export function AboutSettingsTab({
         className="p-3.5 rounded-xl space-y-2 leading-relaxed"
         style={{ background: 'var(--v-input-bg)', color: 'var(--v-text-sec)' }}
       >
-        <div className="font-medium" style={{ color: 'var(--v-text)' }}>
-          架构说明与开源许可
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-medium" style={{ color: 'var(--v-text)' }}>
+            使用协议、免责声明与开源许可
+          </div>
+          <span className="text-[10.5px] font-mono" style={{ color: '#10b981' }}>
+            {settings.accepted_terms_version === CURRENT_TERMS_VERSION
+              ? `已同意 v${CURRENT_TERMS_VERSION}`
+              : '未确认'}
+          </span>
         </div>
         <p className="text-[11px]">
-          VelaChat 采用本地优先（Local-First）架构，消息记录、身份密钥与媒体缓存均存储于本地设备，不依赖中心化消息服务器。客户端基于公开的 Iroh P2P 与标准 OneBot v11 协议进行通信，所连接外部节点及机器人服务的数据与内容由对应服务提供方及使用者自行负责。
+          VelaChat 采用本地优先（Local-First）架构，消息记录、身份密钥与媒体缓存均存储于本地设备，不提供中心化聊天服务器。使用本软件需遵守所在地法律法规及 Apache-2.0 开源许可。
         </p>
+
+        <button
+          type="button"
+          onClick={() => setTermsExpanded((v) => !v)}
+          className="text-[11px] flex items-center gap-1 cursor-pointer"
+          style={{ color: 'var(--v-accent-text)' }}
+        >
+          {termsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          {termsExpanded ? '收起完整协议与免责声明' : '查看完整使用协议与免责声明'}
+        </button>
+
+        {termsExpanded && (
+          <div
+            className="max-h-44 overflow-y-auto p-3 rounded-lg space-y-2.5 text-[11px] leading-relaxed select-text"
+            style={{ background: 'var(--v-surface)', border: '1px solid var(--v-border-subtle)' }}
+          >
+            <p className="font-medium" style={{ color: 'var(--v-text)' }}>
+              {TERMS_INTRO}
+            </p>
+            {TERMS_SECTIONS.map((sec) => (
+              <div key={sec.title} className="space-y-1">
+                <div className="font-semibold" style={{ color: 'var(--v-text)' }}>
+                  {sec.title}
+                </div>
+                <ul className="space-y-0.5 pl-4 list-disc">
+                  {sec.items.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div
           className="pt-2 flex items-center justify-between gap-2 text-[11px] flex-wrap"
           style={{ borderTop: '1px solid var(--v-border-subtle)' }}
