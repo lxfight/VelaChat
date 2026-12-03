@@ -106,7 +106,6 @@ impl TestHarness {
         let core = VelaCore::start(CoreConfig {
             data_dir: data_dir.clone(),
             default_nickname: "协议测试员".into(),
-            create_default_group: false,
             transport: TransportMode::LocalOnly,
         })
         .await

@@ -173,7 +173,8 @@ impl Storage {
                 )?;
             }
 
-            // 2. Sync `group_members` nickname, default card, and avatar_blob.
+            // 2. Sync `group_members` nickname and avatar_blob; preserve custom group cards
+            //    while keeping unset cards strictly empty (`""`).
             let prev_name = sync.previous_name.as_deref();
             match &sync.avatar {
                 AvatarPatch::Keep => {
@@ -182,7 +183,7 @@ impl Storage {
                          SET nickname = ?1,
                              card = CASE
                                  WHEN card = '' OR card = nickname OR (?2 IS NOT NULL AND card = ?2)
-                                 THEN ?1
+                                 THEN ''
                                  ELSE card
                              END
                          WHERE user_id = ?3",
@@ -195,7 +196,7 @@ impl Storage {
                          SET nickname = ?1,
                              card = CASE
                                  WHEN card = '' OR card = nickname OR (?2 IS NOT NULL AND card = ?2)
-                                 THEN ?1
+                                 THEN ''
                                  ELSE card
                              END,
                              avatar_blob = NULL
@@ -209,7 +210,7 @@ impl Storage {
                          SET nickname = ?1,
                              card = CASE
                                  WHEN card = '' OR card = nickname OR (?2 IS NOT NULL AND card = ?2)
-                                 THEN ?1
+                                 THEN ''
                                  ELSE card
                              END,
                              avatar_blob = ?3

@@ -123,13 +123,13 @@ export function Modals({
   const myMember = currentMembers.find((m) => m.user_id === profile.id);
   const [egTitle, setEgTitle] = useState(currentConv?.title || '');
   const [egDesc, setEgDesc] = useState(currentConv?.description || '');
-  const [egCard, setEgCard] = useState(myMember?.card || myMember?.nickname || profile.nickname);
+  const [egCard, setEgCard] = useState(myMember?.card || '');
   const [egAvatar, setEgAvatar] = useState<string | null>(currentConv?.avatar_blob || null);
   const [showGroupCrop, setShowGroupCrop] = useState(false);
 
   // Create group state
   const [cgName, setCgName] = useState('');
-  const [cgBots, setCgBots] = useState<string[]>(bots[0] ? [bots[0][0].id] : []);
+  const [cgBots, setCgBots] = useState<string[]>([]);
   const [cgP2p, setCgP2p] = useState(false);
 
   // Join ticket state
@@ -139,8 +139,32 @@ export function Modals({
   // Add bot state
   const [nbProto, setNbProto] = useState<BotProtocolMode>('reverse_ws');
   const [nbName, setNbName] = useState('');
-  const [nbEp, setNbEp] = useState('ws://127.0.0.1:6199/ws');
+  const [nbEp, setNbEp] = useState('');
   const [nbTok, setNbTok] = useState('');
+
+  // Keep modal drafts synced whenever target modal / profile / conversation changes
+  useEffect(() => {
+    if (modal.kind === 'profile') {
+      setPfNick(profile.nickname);
+      setPfBio(profile.bio || '');
+      setPfPresence(profile.presence || 'online');
+      setPfAvatar(profile.avatar_blob);
+    } else if (modal.kind === 'edit-group' && currentConv) {
+      setEgTitle(currentConv.title || '');
+      setEgDesc(currentConv.description || '');
+      setEgCard(myMember?.card || '');
+      setEgAvatar(currentConv.avatar_blob || null);
+    } else if (modal.kind === 'create-group') {
+      setCgName('');
+      setCgBots([]);
+      setCgP2p(false);
+    } else if (modal.kind === 'add-bot') {
+      setNbProto('reverse_ws');
+      setNbName('');
+      setNbEp('');
+      setNbTok('');
+    }
+  }, [modal.kind, profile.id, profile.nickname, profile.bio, profile.presence, profile.avatar_blob, currentConv?.id, currentConv?.title, currentConv?.description, currentConv?.avatar_blob, myMember?.card]);
 
   // Settings tab & fields
   const [setTab, setSetTab] = useState<SettingsTab>(
@@ -337,10 +361,15 @@ export function Modals({
               <button
                 type="button"
                 onClick={async () => {
+                  const trimmedNick = pfNick.trim();
+                  if (!trimmedNick) {
+                    onToast('用户昵称不能为空', 'error');
+                    return;
+                  }
                   try {
                     await dispatchCommand({
                       UpdateProfile: {
-                        nickname: pfNick.trim() || profile.nickname,
+                        nickname: trimmedNick,
                         bio: pfBio.trim(),
                         presence: pfPresence,
                         avatar_blob: pfAvatar ?? '',
@@ -428,11 +457,12 @@ export function Modals({
               </div>
               <div>
                 <label className="block mb-1" style={{ color: 'var(--v-text-sec)' }}>
-                  我的本群名片
+                  我的本群名片（选填）
                 </label>
                 <input
                   value={egCard}
                   onChange={(e) => setEgCard(e.target.value)}
+                  placeholder="未设置（留空跟随个人昵称）"
                   className="w-full h-9 px-3 rounded-lg outline-none select-text"
                   style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
                 />
@@ -465,24 +495,30 @@ export function Modals({
               <button
                 type="button"
                 onClick={async () => {
+                  const trimmedTitle = egTitle.trim();
+                  if (!trimmedTitle) {
+                    onToast('群名称不能为空', 'error');
+                    return;
+                  }
                   try {
                     await dispatchCommand({
                       ApplyGovernance: {
                         group_id: currentConv.id,
                         action: {
                           kind: 'update_group_info',
-                          title: egTitle.trim() || null,
+                          title: trimmedTitle,
                           description: egDesc.trim(),
                           announcement: null,
                           avatar_blob: egAvatar ?? '',
                         },
                       },
                     });
-                    if (egCard.trim()) {
+                    const trimmedCard = egCard.trim();
+                    if (trimmedCard !== (myMember?.card || '')) {
                       await dispatchCommand({
                         ApplyGovernance: {
                           group_id: currentConv.id,
-                          action: { kind: 'set_member_card', target_user_id: profile.id, card: egCard.trim() },
+                          action: { kind: 'set_member_card', target_user_id: profile.id, card: trimmedCard },
                         },
                       });
                     }
@@ -818,9 +854,7 @@ export function Modals({
             <select
               value={nbProto}
               onChange={(e) => {
-                const v = e.target.value as BotProtocolMode;
-                setNbProto(v);
-                setNbEp(v === 'reverse_ws' ? 'ws://127.0.0.1:6199/ws' : v === 'forward_ws' ? '127.0.0.1:5701' : '127.0.0.1:5700');
+                setNbProto(e.target.value as BotProtocolMode);
               }}
               className="w-full h-9 px-2.5 rounded-lg outline-none"
               style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
@@ -833,7 +867,7 @@ export function Modals({
 
           <div>
             <label className="block mb-1" style={{ color: 'var(--v-text-sec)' }}>
-              Bot 显示名称
+              Bot 显示名称 <span className="text-red-500">*</span>
             </label>
             <input
               value={nbName}
@@ -846,11 +880,18 @@ export function Modals({
 
           <div>
             <label className="block mb-1" style={{ color: 'var(--v-text-sec)' }}>
-              连接地址 / 本地监听端口
+              连接地址 / 本地监听端口 <span className="text-red-500">*</span>
             </label>
             <input
               value={nbEp}
               onChange={(e) => setNbEp(e.target.value)}
+              placeholder={
+                nbProto === 'reverse_ws'
+                  ? '例如：ws://127.0.0.1:6199/ws'
+                  : nbProto === 'forward_ws'
+                  ? '例如：127.0.0.1:5701'
+                  : '例如：127.0.0.1:5700'
+              }
               className="w-full h-9 px-3 rounded-lg outline-none font-mono select-text"
               style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
             />
@@ -881,8 +922,17 @@ export function Modals({
             <button
               type="button"
               onClick={async () => {
+                const finalName = nbName.trim();
+                const finalEp = nbEp.trim();
+                if (!finalName) {
+                  onToast('请输入 Bot 显示名称', 'error');
+                  return;
+                }
+                if (!finalEp) {
+                  onToast('请输入连接地址或本地监听端口', 'error');
+                  return;
+                }
                 try {
-                  const finalName = nbName.trim() || 'OneBot 端点';
                   const cfg: BotConfig = {
                     id: '',
                     numeric_id: 0,
@@ -890,7 +940,7 @@ export function Modals({
                     bio: '',
                     avatar_blob: null,
                     protocol_mode: nbProto,
-                    ws_url: nbEp.trim() || 'ws://127.0.0.1:6199/ws',
+                    ws_url: finalEp,
                     access_token: nbTok.trim() ? nbTok.trim() : null,
                     enabled: true,
                     stream_enabled: true,

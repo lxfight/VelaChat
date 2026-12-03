@@ -35,7 +35,6 @@ pub enum TransportMode {
 pub struct CoreConfig {
     pub data_dir: PathBuf,
     pub default_nickname: String,
-    pub create_default_group: bool,
     pub transport: TransportMode,
 }
 
@@ -45,7 +44,6 @@ impl CoreConfig {
         Self {
             data_dir: base.join("VelaChat"),
             default_nickname: String::new(),
-            create_default_group: true,
             transport: TransportMode::Iroh(IrohConfig::default()),
         }
     }
@@ -111,7 +109,7 @@ impl VelaCore {
             }
         };
 
-        Self::start_initialized(config, storage, keypair, profile, transport).await
+        Self::start_initialized(storage, keypair, profile, transport).await
     }
 
     pub async fn start_with_transport(
@@ -126,11 +124,10 @@ impl VelaCore {
             Some(config.default_nickname.as_str())
         };
         let (keypair, profile) = storage.load_or_create_identity(initial_nick)?;
-        Self::start_initialized(config, storage, keypair, profile, transport).await
+        Self::start_initialized(storage, keypair, profile, transport).await
     }
 
     async fn start_initialized(
-        config: CoreConfig,
         storage: Storage,
         keypair: LocalKeypair,
         profile: UserProfile,
@@ -171,14 +168,6 @@ impl VelaCore {
         {
             let mut gw_guard = inner.gateway.write().expect("gateway lock poisoned");
             *gw_guard = Some(gateway.clone());
-        }
-
-        if config.create_default_group
-            && core.profile().profile_initialized
-            && core.inner.storage.list_conversations()?.is_empty()
-        {
-            core.create_group("Vela 本地群聊".to_string(), vec![])
-                .await?;
         }
 
         for bot in bots {
@@ -455,6 +444,10 @@ impl VelaCore {
             return Ok(None);
         }
 
+        if config.bind_addr.trim().is_empty() {
+            return Err(anyhow!("请填写 OneBot 服务监听地址（例如 127.0.0.1:5700）"));
+        }
+
         let (bot_id, self_numeric_id) = match config
             .self_bot_id
             .as_deref()
@@ -575,9 +568,8 @@ impl VelaCore {
                 nickname,
                 bio,
                 avatar_blob,
-                create_starter_group,
             } => {
-                self.complete_onboarding(nickname, bio, avatar_blob, create_starter_group)
+                self.complete_onboarding(nickname, bio, avatar_blob)
                     .await?;
             }
             AppCommand::ImportBlobFile {

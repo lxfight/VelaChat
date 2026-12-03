@@ -77,7 +77,6 @@ impl VelaCore {
         nickname: String,
         bio: String,
         avatar_blob: Option<String>,
-        create_starter_group: bool,
     ) -> Result<UserProfile> {
         let trimmed = nickname.trim();
         if trimmed.is_empty() {
@@ -94,10 +93,6 @@ impl VelaCore {
                 avatar_blob,
             )
             .await?;
-
-        if create_starter_group && self.inner.storage.list_conversations()?.is_empty() {
-            let _ = self.create_group("我的首个群聊".to_string(), vec![]).await;
-        }
         Ok(updated)
     }
 
@@ -522,8 +517,8 @@ impl VelaCore {
             group_id: group_id.clone(),
             user_id: me.id,
             numeric_id: me.numeric_id,
-            nickname: me.nickname.clone(),
-            card: me.nickname,
+            nickname: me.nickname,
+            card: String::new(),
             avatar_blob: me.avatar_blob,
             kind: SenderKind::Human,
             role: MemberRole::Owner,
@@ -597,8 +592,8 @@ impl VelaCore {
             group_id: group_id.to_string(),
             user_id: bot.id,
             numeric_id: bot.numeric_id,
-            nickname: bot.name.clone(),
-            card: bot.name,
+            nickname: bot.name,
+            card: String::new(),
             avatar_blob: bot.avatar_blob,
             kind: SenderKind::Bot,
             role: MemberRole::Member,
@@ -639,6 +634,14 @@ impl VelaCore {
     }
 
     pub async fn upsert_bot(&self, mut bot: BotConfig) -> Result<BotConfig> {
+        bot.name = bot.name.trim().to_string();
+        bot.ws_url = bot.ws_url.trim().to_string();
+        if bot.name.is_empty() {
+            return Err(anyhow!("端点名称不能为空"));
+        }
+        if bot.ws_url.is_empty() {
+            return Err(anyhow!("端点连接/监听地址不能为空"));
+        }
         if bot.id.trim().is_empty() {
             bot.id = format!("bot-{}", Uuid::now_v7());
         }

@@ -10,7 +10,7 @@ use vela_protocol::{BotConfig, OneBotServerConfig};
 struct HeadlessConfig {
     #[serde(default = "default_data_dir")]
     data_dir: PathBuf,
-    #[serde(default = "default_nickname")]
+    #[serde(default)]
     nickname: String,
     #[serde(default)]
     relay_url: Option<String>,
@@ -36,10 +36,6 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from("./vela-headless-data")
 }
 
-fn default_nickname() -> String {
-    "Vela Headless Host".to_string()
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -47,11 +43,20 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg_path = std::env::args().nth(1);
+    let env_nickname = std::env::var("VELA_NICKNAME").unwrap_or_default();
     let (core_cfg, bots, join_tickets, onebot_server, max_blob_cache_mb) = if let Some(path) =
         cfg_path
     {
         let raw = std::fs::read_to_string(&path)?;
         let parsed: HeadlessConfig = toml::from_str(&raw)?;
+        let effective_nick = if !parsed.nickname.trim().is_empty() {
+            parsed.nickname.trim().to_string()
+        } else {
+            env_nickname.trim().to_string()
+        };
+        if effective_nick.is_empty() {
+            anyhow::bail!("请在配置文件中设置非空 `nickname`，或通过环境变量 `VELA_NICKNAME` 指定节点昵称");
+        }
         let relay_mode = match parsed.relay_url {
             Some(url) if !url.trim().is_empty() => IrohRelayConfig::Custom(url),
             _ => IrohRelayConfig::Default,
@@ -59,8 +64,7 @@ async fn main() -> Result<()> {
         (
             CoreConfig {
                 data_dir: parsed.data_dir,
-                default_nickname: parsed.nickname,
-                create_default_group: true,
+                default_nickname: effective_nick,
                 transport: TransportMode::Iroh(IrohConfig {
                     relay_mode,
                     bind_port: 0,
@@ -72,11 +76,14 @@ async fn main() -> Result<()> {
             parsed.max_blob_cache_mb,
         )
     } else {
+        let effective_nick = env_nickname.trim().to_string();
+        if effective_nick.is_empty() {
+            anyhow::bail!("无界面守护端必须通过配置文件 `nickname` 或环境变量 `VELA_NICKNAME` 指定唯一节点昵称");
+        }
         (
             CoreConfig {
                 data_dir: default_data_dir(),
-                default_nickname: default_nickname(),
-                create_default_group: true,
+                default_nickname: effective_nick,
                 transport: TransportMode::Iroh(IrohConfig::default()),
             },
             Vec::new(),
@@ -105,7 +112,7 @@ async fn main() -> Result<()> {
     let mut bot_ids = Vec::new();
     for entry in bots {
         let num_id = core.resolve_numeric_id("user", &entry.id)?;
-        let bot = BotConfig::new_astrbot_default(
+        let bot = BotConfig::new_onebot_default(
             entry.id,
             num_id,
             entry.name,

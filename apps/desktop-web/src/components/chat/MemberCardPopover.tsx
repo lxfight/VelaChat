@@ -39,7 +39,7 @@ export function MemberCardPopover({
   onConfirm,
   onToast,
 }: MemberCardPopoverProps) {
-  const [editingCardVal, setEditingCardVal] = useState(member.card || member.displayName);
+  const [editingCardVal, setEditingCardVal] = useState(member.card || '');
   const [showCardEdit, setShowCardEdit] = useState(false);
 
   return (
@@ -102,7 +102,7 @@ export function MemberCardPopover({
               <input
                 value={editingCardVal}
                 onChange={(e) => setEditingCardVal(e.target.value)}
-                placeholder="输入群名片..."
+                placeholder="输入群名片（留空清除）..."
                 className="flex-1 h-7 px-2 rounded-lg outline-none select-text"
                 style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
               />

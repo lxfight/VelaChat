@@ -20,7 +20,6 @@ async fn bb_onboarding_01_mandatory_personalized_init() {
     let core = VelaCore::start(CoreConfig {
         data_dir: dir.clone(),
         default_nickname: String::new(),
-        create_default_group: true,
         transport: TransportMode::LocalOnly,
     })
     .await
@@ -36,35 +35,94 @@ async fn bb_onboarding_01_mandatory_personalized_init() {
 
     // 2. Whitespace-only or empty nicknames must be rejected
     assert!(
-        core.complete_onboarding("   ".into(), String::new(), None, true)
+        core.complete_onboarding("   ".into(), String::new(), None)
             .await
             .is_err()
     );
 
-    // 3. Valid onboarding completes profile, sets initialized=true, and optionally creates starter group
+    // 3. Valid onboarding completes profile, sets initialized=true, and does NOT auto-create hardcoded default groups
     let completed = core
-        .complete_onboarding("林晚".into(), "本地优先 IM 用户".into(), None, true)
+        .complete_onboarding("林晚".into(), "本地优先 IM 用户".into(), None)
         .await
         .expect("complete onboarding");
     assert!(completed.profile_initialized);
     assert_eq!(completed.nickname, "林晚");
     assert_eq!(completed.bio, "本地优先 IM 用户");
-    assert_eq!(core.list_conversations().unwrap().len(), 1);
+    assert!(
+        core.list_conversations().unwrap().is_empty(),
+        "must not auto-create any hardcoded starter group"
+    );
+
+    // 4. Creating a custom group leaves member.card strictly empty (no default card = nickname)
+    let grp = core.create_group("研发讨论组".into(), vec![]).await.unwrap();
+    let members = core.list_group_members(&grp.id).unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].nickname, "林晚");
+    assert_eq!(
+        members[0].card, "",
+        "group card must default to empty rather than duplicating nickname"
+    );
+
+    // Updating global nickname updates member.nickname while keeping unset card strictly empty
+    core.update_profile(
+        "林晚Pro".into(),
+        "本地优先 IM 用户".into(),
+        vela_protocol::UserPresence::Online,
+        None,
+    )
+    .await
+    .unwrap();
+    let updated_members = core.list_group_members(&grp.id).unwrap();
+    assert_eq!(updated_members[0].nickname, "林晚Pro");
+    assert_eq!(updated_members[0].card, "");
+
+    // Empty bot name, empty bot endpoint, and empty enabled OneBot server bind_addr must all be rejected
+    assert!(
+        core.upsert_bot(vela_protocol::BotConfig::new_onebot_default(
+            "empty-name",
+            0,
+            "   ",
+            "ws://127.0.0.1:6199/ws",
+            None,
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        core.upsert_bot(vela_protocol::BotConfig::new_onebot_default(
+            "empty-url",
+            0,
+            "ValidBot",
+            "   ",
+            None,
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        core.configure_onebot_server(vela_protocol::OneBotServerConfig {
+            enabled: true,
+            bind_addr: "   ".into(),
+            access_token: None,
+            self_bot_id: None,
+        })
+        .await
+        .is_err()
+    );
 
     core.shutdown().await;
 
-    // 4. Restarting with empty default_nickname keeps the persisted initialized profile
+    // 5. Restarting with empty default_nickname keeps the persisted initialized profile
     let reopened = VelaCore::start(CoreConfig {
         data_dir: dir.clone(),
         default_nickname: String::new(),
-        create_default_group: true,
         transport: TransportMode::LocalOnly,
     })
     .await
     .expect("reopen VelaCore");
     let reloaded = reopened.profile();
     assert!(reloaded.profile_initialized);
-    assert_eq!(reloaded.nickname, "林晚");
+    assert_eq!(reloaded.nickname, "林晚Pro");
     assert_eq!(reloaded.bio, "本地优先 IM 用户");
 
     reopened.shutdown().await;
@@ -81,7 +139,6 @@ async fn bb_p2p_03_group_and_friend_approval() {
         VelaCore::start(CoreConfig {
             data_dir: dir,
             default_nickname: nick.into(),
-            create_default_group: false,
             transport: TransportMode::Iroh(IrohConfig {
                 relay_mode: IrohRelayConfig::Disabled,
                 bind_port: 0,

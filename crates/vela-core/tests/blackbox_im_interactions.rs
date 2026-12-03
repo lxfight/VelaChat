@@ -68,7 +68,6 @@ async fn bb_im_01_multiselect_forward_edit_retry_and_media() {
         CoreConfig {
             data_dir: dir.clone(),
             default_nickname: "交互验收员".into(),
-            create_default_group: false,
             transport: TransportMode::LocalOnly,
         },
         transport.clone(),
@@ -278,7 +277,6 @@ async fn bb_im_01_multiselect_forward_edit_retry_and_media() {
     let reopened = VelaCore::start(CoreConfig {
         data_dir: dir.clone(),
         default_nickname: "ignored".into(),
-        create_default_group: false,
         transport: TransportMode::LocalOnly,
     })
     .await

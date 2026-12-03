@@ -1,4 +1,4 @@
-# Multi-stage build for VelaChat Headless Daemon (7x24h AstrBot host + P2P sync anchor)
+# Multi-stage build for VelaChat Headless Daemon (7x24h OneBot v11 host + P2P sync anchor)
 FROM rust:1.91-slim-bookworm AS builder
 
 WORKDIR /src

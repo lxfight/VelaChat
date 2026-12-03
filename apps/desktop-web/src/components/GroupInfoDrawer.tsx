@@ -77,7 +77,7 @@ export function GroupInfoDrawer({
     () => members.find((m) => m.id === profile.id) || null,
     [members, profile.id]
   );
-  const myCurrentCard = myMember?.card?.trim() || myMember?.displayName || profile.nickname;
+  const myCurrentCard = myMember?.card?.trim() || '';
 
   // Reset transient state when switching conversations
   useEffect(() => {
@@ -151,7 +151,7 @@ export function GroupInfoDrawer({
         },
       });
       setEditingMyCard(false);
-      onToast(trimmed ? '本群名片已更新' : '已恢复默认昵称', 'success');
+      onToast(trimmed ? '本群名片已更新' : '已清除本群名片', 'success');
     } catch (err) {
       onToast(`修改名片失败: ${String(err)}`, 'error');
     } finally {
@@ -520,7 +520,7 @@ export function GroupInfoDrawer({
                     setEditingMyCard(false);
                   }
                 }}
-                placeholder={profile.nickname}
+                placeholder="未设置（留空跟随个人昵称）"
                 className="flex-1 min-w-0 h-6 px-2 rounded-md outline-none text-[11.5px] select-text"
                 style={{ background: 'var(--v-input-bg)', color: 'var(--v-text)' }}
               />
@@ -539,14 +539,16 @@ export function GroupInfoDrawer({
             <button
               type="button"
               onClick={() => {
-                setMyCardInput(myMember?.card || '');
+                setMyCardInput(myCurrentCard);
                 setEditingMyCard(true);
               }}
-              title="点击修改我的本群名片"
+              title="点击设置或修改我的本群名片"
               className="min-w-0 flex items-center gap-1 px-1.5 py-0.5 rounded-md cursor-pointer hover:bg-black/5 transition"
-              style={{ color: 'var(--v-text)' }}
+              style={{ color: myCurrentCard ? 'var(--v-text)' : 'var(--v-text-muted)' }}
             >
-              <span className="truncate font-medium">{myCurrentCard}</span>
+              <span className={myCurrentCard ? 'truncate font-medium' : 'truncate'}>
+                {myCurrentCard || '未设置'}
+              </span>
               <Pencil size={10.5} style={{ color: 'var(--v-text-muted)' }} className="shrink-0" />
             </button>
           )}

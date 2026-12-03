@@ -100,7 +100,7 @@ pub fn format_onebot_message_event(
             "sender": {
                 "user_id": msg.sender_numeric_id,
                 "nickname": msg.sender_name,
-                "card": sender_card.unwrap_or(&msg.sender_name),
+                "card": sender_card.unwrap_or(""),
                 "sex": "unknown",
                 "age": 0,
                 "area": "",
@@ -373,7 +373,7 @@ fn build_ws_request(
     Ok(req)
 }
 
-fn normalize_bind_addr(raw: &str) -> String {
+fn normalize_bind_addr(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("http://")
@@ -381,11 +381,12 @@ fn normalize_bind_addr(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("ws://"))
         .or_else(|| trimmed.strip_prefix("wss://"))
         .unwrap_or(trimmed);
-    stripped
-        .split('/')
-        .next()
-        .unwrap_or("127.0.0.1:5700")
-        .to_string()
+    let host_port = stripped.split('/').next().unwrap_or("").trim();
+    if host_port.is_empty() {
+        None
+    } else {
+        Some(host_port.to_string())
+    }
 }
 
 async fn run_server_bot_loop(
@@ -394,7 +395,13 @@ async fn run_server_bot_loop(
     callbacks: Arc<dyn OneBotCallbacks>,
 ) {
     callbacks.on_status_changed(config.id.clone(), BotConnectionState::Connecting);
-    let bind_addr = normalize_bind_addr(&config.ws_url);
+    let Some(bind_addr) = normalize_bind_addr(&config.ws_url) else {
+        callbacks.on_status_changed(
+            config.id.clone(),
+            BotConnectionState::Error("未配置有效的本地监听地址".to_string()),
+        );
+        return;
+    };
     let srv_cfg = OneBotServerConfig {
         enabled: true,
         bind_addr: bind_addr.clone(),

@@ -118,6 +118,14 @@ export function BotWorkbench({
     successMessage?: string
   ) => {
     if (!bot || saving) return;
+    if (!draft.name.trim()) {
+      onToast('端点名称不能为空', 'error');
+      return;
+    }
+    if (!draft.wsUrl.trim()) {
+      onToast('请填写端点连接或监听地址', 'error');
+      return;
+    }
     setSaving(true);
     try {
       const updated = BotDraftMapper.toBotConfig(bot, draft, avatarOverride);

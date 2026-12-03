@@ -25,7 +25,6 @@ async fn blackbox_phase3_http_ws_governance_search_and_ops() {
     let node_a = VelaCore::start(CoreConfig {
         data_dir: dir_a.clone(),
         default_nickname: "群主Alpha".into(),
-        create_default_group: false,
         transport: TransportMode::Iroh(IrohConfig {
             relay_mode: IrohRelayConfig::Disabled,
             bind_port: 0,
@@ -130,7 +129,6 @@ async fn blackbox_phase3_http_ws_governance_search_and_ops() {
     let node_b = VelaCore::start(CoreConfig {
         data_dir: dir_b.clone(),
         default_nickname: "成员Beta".into(),
-        create_default_group: false,
         transport: TransportMode::Iroh(IrohConfig {
             relay_mode: IrohRelayConfig::Disabled,
             bind_port: 0,
@@ -246,7 +244,6 @@ async fn blackbox_phase3_http_ws_governance_search_and_ops() {
     let restored_node = VelaCore::start(CoreConfig {
         data_dir: dir_restore.clone(),
         default_nickname: "临时".into(),
-        create_default_group: false,
         transport: TransportMode::LocalOnly,
     })
     .await

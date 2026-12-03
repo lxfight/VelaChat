@@ -90,17 +90,6 @@ impl BotConfig {
         }
     }
 
-    /// Backwards-compatible alias for `new_onebot_default`.
-    pub fn new_astrbot_default(
-        id: impl Into<String>,
-        numeric_id: i64,
-        name: impl Into<String>,
-        ws_url: impl Into<String>,
-        access_token: Option<String>,
-    ) -> Self {
-        Self::new_onebot_default(id, numeric_id, name, ws_url, access_token)
-    }
-
     /// Returns `true` if transport/session parameters changed and require restarting
     /// the OneBot connection. Profile-only edits (`name`, `bio`, `avatar_blob`,
     /// `stream_enabled`) return `false` so they hot-sync without dropping the socket.
@@ -131,23 +120,12 @@ pub struct ProtocolLogEntry {
 }
 
 /// Configuration for the optional local OneBot v11 HTTP API + Forward WebSocket server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OneBotServerConfig {
     pub enabled: bool,
-    /// Bind address (defaults to loopback `127.0.0.1:5700` for security).
+    /// Bind address (must be explicitly configured when `enabled = true`, e.g. `127.0.0.1:5700`).
     pub bind_addr: String,
     pub access_token: Option<String>,
     /// Optional bot identity ID this server represents; falls back to first bot or local profile.
     pub self_bot_id: Option<String>,
-}
-
-impl Default for OneBotServerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bind_addr: "127.0.0.1:5700".to_string(),
-            access_token: None,
-            self_bot_id: None,
-        }
-    }
 }

@@ -335,6 +335,29 @@ impl Storage {
             )?;
             ensure_column(conn, "bots", "stream_enabled", "INTEGER NOT NULL DEFAULT 1")?;
             ensure_column(conn, "group_members", "avatar_blob", "TEXT")?;
+
+            // One-time v8 -> v9 cleanup: clear legacy auto-filled group cards that merely duplicated nickname.
+            let prev_ver: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'card_cleanup_v9'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if prev_ver.is_none() {
+                conn.execute(
+                    "UPDATE group_members SET card = '' WHERE card = nickname",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('card_cleanup_v9', '1')",
+                    [],
+                )?;
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '9')",
+                [],
+            )?;
             Ok(())
         })
     }

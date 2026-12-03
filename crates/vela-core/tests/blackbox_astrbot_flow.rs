@@ -157,7 +157,6 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
     let core = VelaCore::start(CoreConfig {
         data_dir: temp_dir.clone(),
         default_nickname: "测试用户".into(),
-        create_default_group: false,
         transport: TransportMode::LocalOnly,
     })
     .await
@@ -166,7 +165,7 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
     let mut events = core.subscribe_events();
 
     let bot = core
-        .upsert_bot(BotConfig::new_astrbot_default(
+        .upsert_bot(BotConfig::new_onebot_default(
             "astrbot-main",
             0,
             "AstrBot",
@@ -242,7 +241,6 @@ async fn blackbox_astrbot_group_roundtrip_and_persistence() {
     let reopened = VelaCore::start(CoreConfig {
         data_dir: temp_dir.clone(),
         default_nickname: "另一个名字".into(),
-        create_default_group: false,
         transport: TransportMode::LocalOnly,
     })
     .await

@@ -76,7 +76,6 @@ async fn blackbox_p2p_two_nodes_catchup_and_astrbot_roundtrip() {
     let node_a = VelaCore::start(CoreConfig {
         data_dir: dir_a.clone(),
         default_nickname: "群主小A".into(),
-        create_default_group: false,
         transport: TransportMode::Iroh(IrohConfig {
             relay_mode: IrohRelayConfig::Disabled,
             bind_port: 0,
@@ -88,7 +87,7 @@ async fn blackbox_p2p_two_nodes_catchup_and_astrbot_roundtrip() {
     let mut events_a = node_a.subscribe_events();
 
     let bot = node_a
-        .upsert_bot(BotConfig::new_astrbot_default(
+        .upsert_bot(BotConfig::new_onebot_default(
             "astrbot-host",
             0,
             "AstrBot",
@@ -157,7 +156,6 @@ async fn blackbox_p2p_two_nodes_catchup_and_astrbot_roundtrip() {
     let node_b = VelaCore::start(CoreConfig {
         data_dir: dir_b.clone(),
         default_nickname: "群友小B".into(),
-        create_default_group: false,
         transport: TransportMode::Iroh(IrohConfig {
             relay_mode: IrohRelayConfig::Disabled,
             bind_port: 0,

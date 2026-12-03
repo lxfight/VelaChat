@@ -69,10 +69,10 @@ impl VelaCore {
             Some(b) => b,
             None if bot_id == "__onebot_server__" => {
                 let me = self.profile();
-                BotConfig::new_astrbot_default(
+                BotConfig::new_onebot_default(
                     "__onebot_server__",
                     me.numeric_id,
-                    "VelaBot",
+                    me.nickname,
                     "",
                     None,
                 )
@@ -757,17 +757,28 @@ impl VelaCore {
                 let mut friends = vec![json!({
                     "user_id": me.numeric_id,
                     "nickname": me.nickname,
-                    "remark": me.nickname,
+                    "remark": "",
                 })];
                 let mut seen = std::collections::HashSet::new();
                 seen.insert(me.numeric_id);
+                if let Ok(contacts) = self.inner.storage.list_contacts() {
+                    for c in contacts {
+                        if seen.insert(c.numeric_id) {
+                            friends.push(json!({
+                                "user_id": c.numeric_id,
+                                "nickname": c.nickname,
+                                "remark": c.remark,
+                            }));
+                        }
+                    }
+                }
                 if let Ok(all_bots) = self.inner.storage.list_bots() {
                     for b in all_bots {
                         if b.id != bot.id && seen.insert(b.numeric_id) {
                             friends.push(json!({
                                 "user_id": b.numeric_id,
                                 "nickname": b.name,
-                                "remark": b.name,
+                                "remark": "",
                             }));
                         }
                     }

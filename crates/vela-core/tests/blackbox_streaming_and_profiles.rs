@@ -135,7 +135,6 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
     let core = VelaCore::start(CoreConfig {
         data_dir: temp_dir.clone(),
         default_nickname: "初始用户".into(),
-        create_default_group: false,
         transport: TransportMode::LocalOnly,
     })
     .await
@@ -253,7 +252,7 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
     let grp_members = core.list_group_members(&group.id).unwrap();
     let bot_member = grp_members.iter().find(|m| m.user_id == bot_a.id).unwrap();
     assert_eq!(bot_member.nickname, "通用助手 Pro");
-    assert_eq!(bot_member.card, "通用助手 Pro");
+    assert_eq!(bot_member.card, "");
     assert_eq!(bot_member.numeric_id, 987654321);
     assert_eq!(bot_member.avatar_blob.as_deref(), Some(avatar_meta.hash.as_str()));
 
@@ -331,7 +330,6 @@ async fn blackbox_streaming_pure_onebot_and_profile_persistence() {
     let reopened = VelaCore::start(CoreConfig {
         data_dir: temp_dir.clone(),
         default_nickname: "ignored".into(),
-        create_default_group: false,
         transport: TransportMode::LocalOnly,
     })
     .await

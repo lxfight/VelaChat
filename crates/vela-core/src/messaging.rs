@@ -505,16 +505,16 @@ impl VelaCore {
             return;
         };
 
-        let sender_role = if conv.kind == ConversationKind::Group {
+        let (sender_role, sender_card) = if conv.kind == ConversationKind::Group {
             self.inner
                 .storage
                 .list_group_members(&conv.id)
                 .ok()
                 .and_then(|ms| ms.into_iter().find(|m| m.user_id == msg.sender_id))
-                .map(|m| m.role)
-                .unwrap_or(MemberRole::Member)
+                .map(|m| (m.role, m.card))
+                .unwrap_or((MemberRole::Member, String::new()))
         } else {
-            MemberRole::Member
+            (MemberRole::Member, String::new())
         };
 
         let target_bots: Vec<BotConfig> = match conv.kind {
@@ -557,7 +557,7 @@ impl VelaCore {
                 continue;
             }
 
-            gw.push_message_event(&bot, conv, msg, Some(&msg.sender_name), sender_role)
+            gw.push_message_event(&bot, conv, msg, Some(sender_card.as_str()), sender_role)
                 .await;
         }
 
@@ -584,7 +584,7 @@ impl VelaCore {
                         "sender": {
                             "user_id": msg.sender_numeric_id,
                             "nickname": msg.sender_name,
-                            "card": msg.sender_name,
+                            "card": sender_card,
                             "role": sender_role.as_onebot_str(),
                         }
                     }),

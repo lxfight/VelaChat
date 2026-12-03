@@ -108,7 +108,7 @@ export class EntityRegistry {
         numericId: bot.numeric_id,
         displayName: customCard || bot.name,
         nickname: bot.name,
-        card: customCard || bot.name,
+        card: customCard,
         bio: bot.bio || '',
         avatarBlob: bot.avatar_blob,
         kind: 'bot',
@@ -269,11 +269,11 @@ export class BotDraftMapper {
     const nextId = Number.isFinite(parsedId) && parsedId > 0 ? Math.trunc(parsedId) : bot.numeric_id;
     const nextHb = Math.max(3000, Number(draft.heartbeatMs) || 15000);
     return (
-      (draft.name.trim() || bot.name) !== bot.name ||
+      draft.name.trim() !== bot.name ||
       nextId !== bot.numeric_id ||
       draft.bio.trim() !== (bot.bio || '') ||
       draft.protocolMode !== (bot.protocol_mode || 'reverse_ws') ||
-      (draft.wsUrl.trim() || bot.ws_url) !== bot.ws_url ||
+      draft.wsUrl.trim() !== bot.ws_url ||
       draft.httpPostUrl.trim() !== (bot.http_post_url || '') ||
       (draft.accessToken.trim() || '') !== (bot.access_token || '') ||
       nextHb !== (bot.heartbeat_interval_ms || 15000) ||
@@ -290,12 +290,12 @@ export class BotDraftMapper {
     const numericId = Number.isFinite(parsedId) && parsedId > 0 ? Math.trunc(parsedId) : base.numeric_id;
     return {
       ...base,
-      name: draft.name.trim() || base.name,
+      name: draft.name.trim(),
       numeric_id: numericId,
       bio: draft.bio.trim(),
       avatar_blob: avatarOverride ? avatarOverride.value : base.avatar_blob,
       protocol_mode: draft.protocolMode,
-      ws_url: draft.wsUrl.trim() || base.ws_url,
+      ws_url: draft.wsUrl.trim(),
       http_post_url: draft.httpPostUrl.trim() ? draft.httpPostUrl.trim() : null,
       access_token: draft.accessToken.trim() ? draft.accessToken.trim() : null,
       heartbeat_interval_ms: Math.max(3000, Number(draft.heartbeatMs) || 15000),

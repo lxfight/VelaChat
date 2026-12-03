@@ -26,7 +26,6 @@ async fn bb_p2p_02_direct_dm_governance_catchup_and_typing() {
     let node_a = VelaCore::start(CoreConfig {
         data_dir: dir_a.clone(),
         default_nickname: "Alice".into(),
-        create_default_group: false,
         transport: iroh_local(),
     })
     .await
@@ -35,7 +34,6 @@ async fn bb_p2p_02_direct_dm_governance_catchup_and_typing() {
     let node_b = VelaCore::start(CoreConfig {
         data_dir: dir_b.clone(),
         default_nickname: "Bob".into(),
-        create_default_group: false,
         transport: iroh_local(),
     })
     .await

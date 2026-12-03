@@ -27,7 +27,6 @@ export function OnboardingView({
   const [nickname, setNickname] = useState('');
   const [bio, setBio] = useState('');
   const [avatarBlob, setAvatarBlob] = useState<string | null>(profile.avatar_blob);
-  const [createStarterGroup, setCreateStarterGroup] = useState(true);
   const [showCrop, setShowCrop] = useState(false);
   const [backupJson, setBackupJson] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -50,7 +49,6 @@ export function OnboardingView({
           nickname: trimmedNick,
           bio: bio.trim(),
           avatar_blob: avatarBlob,
-          create_starter_group: createStarterGroup,
         },
       });
       await onReloadSnapshot();
@@ -242,16 +240,6 @@ export function OnboardingView({
                 ))}
               </div>
             </div>
-
-            <label className="flex items-center gap-2 cursor-pointer" style={{ color: 'var(--v-text-sec)' }}>
-              <input
-                type="checkbox"
-                checked={createStarterGroup}
-                onChange={(e) => setCreateStarterGroup(e.target.checked)}
-                className="accent-[#1d9bf0]"
-              />
-              <span>初始化后自动创建一个本地默认群聊</span>
-            </label>
 
             <button
               type="button"

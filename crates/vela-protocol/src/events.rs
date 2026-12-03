@@ -129,8 +129,6 @@ pub enum AppCommand {
         bio: String,
         #[serde(default)]
         avatar_blob: Option<String>,
-        #[serde(default)]
-        create_starter_group: bool,
     },
     ImportBlobFile {
         conversation_id: String,

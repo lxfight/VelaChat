@@ -91,18 +91,22 @@ export function AboutSettingsTab({
               <span className="text-sm font-semibold" style={{ color: 'var(--v-text)' }}>
                 VelaChat
               </span>
-              <span
-                className="px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium"
-                style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
-              >
-                v{appInfo.version}
-              </span>
-              <span
-                className="px-1.5 py-0.5 rounded text-[10px] font-mono"
-                style={{ background: 'var(--v-surface)', color: 'var(--v-text-muted)' }}
-              >
-                {appInfo.os} · {appInfo.arch}
-              </span>
+              {appInfo.version && (
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium"
+                  style={{ background: 'var(--v-accent-soft)', color: 'var(--v-accent-text)' }}
+                >
+                  v{appInfo.version}
+                </span>
+              )}
+              {appInfo.os && appInfo.arch && (
+                <span
+                  className="px-1.5 py-0.5 rounded text-[10px] font-mono"
+                  style={{ background: 'var(--v-surface)', color: 'var(--v-text-muted)' }}
+                >
+                  {appInfo.os} · {appInfo.arch}
+                </span>
+              )}
             </div>
             <div className="text-[11px] mt-1 leading-snug" style={{ color: 'var(--v-text-sec)' }}>
               开源、本地优先的 P2P 与 OneBot v11 桌面即时通讯客户端
